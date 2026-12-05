@@ -111,25 +111,18 @@ Qml2Imports = qml
 Write-Host "==> Locating WiX tools"
 function Find-Wix {
     param([string]$Bin)
-    if ($Bin -and (Test-Path (Join-Path $Bin "candle.exe"))) { return $Bin }
+    # This project uses WiX v4+ authoring; WiX v3's candle.exe cannot compile it.
     if ($Bin -and (Test-Path (Join-Path $Bin "wix.exe"))) { return $Bin }
-    $cands = @(
-        "C:\Program Files (x86)\WiX Toolset v3.14\bin",
-        "C:\Program Files (x86)\WiX Toolset v3.11\bin",
-        "C:\Program Files\WiX Toolset v3.14\bin",
-        "C:\Program Files\WiX Toolset v3.11\bin"
-    )
-    foreach ($c in $cands) { if (Test-Path (Join-Path $c "candle.exe")) { return $c } }
-    $wix4 = Get-Command wix.exe -ErrorAction SilentlyContinue
-    if ($wix4) { return (Split-Path $wix4.Source) }
+    $wix = Get-Command wix.exe -ErrorAction SilentlyContinue
+    if ($wix) { return (Split-Path $wix.Source) }
     $dotnetWix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
     if (Test-Path $dotnetWix) { return (Split-Path $dotnetWix) }
     return $null
 }
 $wix = Find-Wix $WixBin
 if (!$wix) {
-    Write-Warning "WiX Toolset not found. Staging completed at: $stage"
-    Write-Warning "Install WiX (e.g. 'dotnet tool install --global wix' or WiX v3) and re-run to produce the .msi."
+    Write-Warning "WiX v4+ not found. Staging completed at: $stage"
+    Write-Warning "Install WiX with 'dotnet tool install --global wix --version 5.0.2' and re-run to produce the .msi."
     Write-Host "STAGED=$stage"
     exit 0
 }
@@ -143,25 +136,12 @@ $objDir = Join-Path $root "installer\obj"
 if (Test-Path $objDir) { Remove-Item -Recurse -Force $objDir }
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
-if (Test-Path (Join-Path $wix "candle.exe")) {
-    $heat = Join-Path $wix "heat.exe"
-    if (!(Test-Path $heat)) { throw "heat.exe not found in $wix" }
-    Write-Host "==> Harvesting staged files"
-    & $heat dir $stage -cg HarvestedFiles -dr INSTALLFOLDER -scom -sreg -srd -var var.StageDir -ag -out $assetsWxs
-    if ($LASTEXITCODE -ne 0) { throw "heat failed ($LASTEXITCODE)" }
-    Write-Host "==> Compiling MSI (WiX v3)"
-    & (Join-Path $wix "candle.exe") -nologo -dStageDir=$stage -dProductVersion=$Version -out "$objDir\" $wxs $assetsWxs
-    if ($LASTEXITCODE -ne 0) { throw "candle failed ($LASTEXITCODE)" }
-    & (Join-Path $wix "light.exe") -nologo -ext WixUIExtension -out $msi "$objDir\rustblox-studio.wixobj" "$objDir\assets.wixobj"
-    if ($LASTEXITCODE -ne 0) { throw "light failed ($LASTEXITCODE)" }
-} else {
-    Write-Host "==> Building MSI (WiX v4+/v7)"
-    $wixExe = Join-Path $wix "wix.exe"
-    # Ensure UI extension is available (best-effort)
-    & $wixExe extension add WixToolset.UI.wixext 2>$null | Out-Null
-    & $wixExe build -arch x64 -ext WixToolset.UI.wixext -d StageDir=$stage -d ProductVersion=$Version -o $msi $wxs
-    if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
-}
+Write-Host "==> Building MSI (WiX v4+)"
+$wixExe = Join-Path $wix "wix.exe"
+# Ensure the matching UI extension is available (best-effort).
+& $wixExe extension add WixToolset.UI.wixext/5.0.2 2>$null | Out-Null
+& $wixExe build -arch x64 -ext WixToolset.UI.wixext -d StageDir=$stage -d ProductVersion=$Version -o $msi $wxs
+if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
 
 Write-Host "==> MSI created: $msi"
 "MSI=$msi"

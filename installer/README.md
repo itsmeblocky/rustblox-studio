@@ -13,9 +13,7 @@ This folder contains the packaging scripts and WiX authoring to produce a **Wind
 - **Rust toolchain** (MSVC target) and workspace dependencies
 - **Qt 6.8.3 (msvc2022_64)** with `bin/windeployqt.exe` (repo default: `.tools/Qt/6.8.3/msvc2022_64`)
 - **Visual C++ Redistributable** on target machines (the build uses `--compiler-runtime` with windeployqt when available; installing the VC++ redist on end-user machines is recommended)
-- **WiX Toolset** to generate the `.msi`
-  - **WiX v3** (recommended with this script): needs `heat.exe`, `candle.exe`, `light.exe` (e.g. WiX Toolset v3.11/v3.14)
-  - **WiX v4**: `wix.exe` (script detects it, but harvesting/authoring flow is primarily set up for v3)
+- **WiX v5.0.2** to generate the `.msi` (the authoring uses WiX v4+ syntax; WiX v3 is not compatible)
 
 ## Build the MSI
 From the repository root (PowerShell):
@@ -34,7 +32,7 @@ Outputs:
 - Staging: `installer/staging/`
 - MSI (on success): `installer/out/RustbloxStudio-<Version>.msi`
 
-If WiX is not installed, the script **stops after staging** and reports the staging directory so you can install WiX and re-run.
+If WiX v4+ is not installed, the script **stops after staging** and reports the staging directory so you can install WiX and re-run.
 
 ## Runtime/asset resolution
 The app resolves bundled Studio assets from `assets/studio` relative to the **executable/install directory** (with dev-workspace fallback), so the installed `assets/` folder must remain alongside `rbx-studio-app.exe`.
