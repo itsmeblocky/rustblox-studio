@@ -75,4 +75,4 @@ jobs:
           generate_release_notes: true
           files: |
             installer/out/RustbloxStudio-${{ steps.vars.outputs.version }}.msi
-            installer/out/RustbloxStudio-${{ steps.vars.outputs.version }}-windows-x64.exe
+            installer/out/RustbloxStudio-${{ steps.vars.outputs.version }}-windows-x64-portable.zip
