@@ -305,9 +305,9 @@ impl OAuthConfig {
         })?;
         let cfg: OAuthConfig = serde_json::from_str(&text)
             .with_context(|| format!("parsing {}", path.display()))?;
-        if cfg.client_id.trim().is_empty() {
+        if cfg.client_id.trim().is_empty() || cfg.client_secret.trim().is_empty() {
             return Err(anyhow!(
-                "{} has an empty client_id — fill it in from the Roblox Creator Dashboard",
+                "{} needs both client_id and client_secret from your Roblox Creator Dashboard OAuth app",
                 path.display()
             ));
         }

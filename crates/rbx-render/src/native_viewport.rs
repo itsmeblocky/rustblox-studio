@@ -156,10 +156,7 @@ impl App {
             width: size.width.max(1),
             height: size.height.max(1),
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+        let instance = wgpu::Instance::new(crate::instance_descriptor());
         let surface = instance
             .create_surface(window.clone())
             .expect("create surface");

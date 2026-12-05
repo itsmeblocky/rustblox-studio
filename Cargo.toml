@@ -12,7 +12,7 @@ default-members = ["crates/rbx-player"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "0.1.2"
 authors = ["Rustblox"]
 
 [workspace.dependencies]

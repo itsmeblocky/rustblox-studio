@@ -1144,7 +1144,7 @@ struct StudioApp {
         {
             return;
         }
-        let path = workspace_root().join("secrets").join("roblox_oauth.json");
+        let path = oauth_config_path();
         let cfg = match roblox_api::OAuthConfig::load(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1192,8 +1192,44 @@ struct StudioApp {
             state.login_gen += 1;
         });
     }),
+    open_oauth_config: qt_method!(fn open_oauth_config(&mut self) {
+        let path = oauth_config_path();
+        let result = (|| -> anyhow::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !path.is_file() {
+                let template = r#"{
+  "client_id": "",
+  "client_secret": "",
+  "redirect_uri": "http://localhost:53682/callback",
+  "authorize_url": "https://apis.roblox.com/oauth/v1/authorize",
+  "token_url": "https://apis.roblox.com/oauth/v1/token",
+  "userinfo_url": "https://apis.roblox.com/oauth/v1/userinfo",
+  "scopes": ["openid", "profile", "universe:read", "universe.place:read"]
+}
+"#;
+                std::fs::write(&path, template)?;
+            }
+            #[cfg(windows)]
+            std::process::Command::new("notepad.exe")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| anyhow!("could not open {}: {e}", path.display()))?;
+            #[cfg(not(windows))]
+            std::process::Command::new("xdg-open")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| anyhow!("could not open {}: {e}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.login_status = QString::from(format!("Could not open OAuth setup: {e}"));
+            self.login_changed();
+        }
+    }),
     restore_session: qt_method!(fn restore_session(&mut self) {
-        let path = workspace_root().join("secrets").join("roblox_oauth.json");
+        let path = oauth_config_path();
         let shared = self.async_state.clone();
         std::thread::spawn(move || {
             let Ok(Some(mut session)) = roblox_api::load_session() else { return };
@@ -1247,7 +1283,7 @@ struct StudioApp {
         {
             return;
         }
-        let path = workspace_root().join("secrets").join("roblox_oauth.json");
+        let path = oauth_config_path();
         let cfg = match roblox_api::OAuthConfig::load(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -2560,6 +2596,25 @@ fn collect_parts_from_wire(node: &ExplorerWireNode, out: &mut Vec<rbx_core::Part
     }
 }
 
+fn oauth_config_path() -> PathBuf {
+    // Prefer per-user config so installed builds never read/write the source tree.
+    let user_config = std::env::var_os("LOCALAPPDATA").map(|local_app_data| {
+        PathBuf::from(local_app_data)
+            .join("RustbloxStudio")
+            .join("roblox_oauth.json")
+    });
+    if let Some(path) = user_config.as_ref().filter(|path| path.is_file()) {
+        return path.clone();
+    }
+
+    // Keep the ignored workspace config as a convenient source-build fallback.
+    let workspace_config = workspace_root().join("secrets").join("roblox_oauth.json");
+    if workspace_config.is_file() {
+        return workspace_config;
+    }
+    user_config.unwrap_or(workspace_config)
+}
+
 fn workspace_root() -> PathBuf {
     // Dev workspace (source tree)
     let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3207,6 +3262,10 @@ ApplicationWindow {{
         function onLogin_changed() {{
             if (studio.login_user !== "" && root.startNav === "Experiences") {{
                 studio.refresh_experiences();
+            }}
+            var loginError = studio.login_status || "";
+            if (studio.login_user === "" && !studio.login_busy && loginError !== "" && loginError !== "Signed out.") {{
+                loginSetupPopup.open();
             }}
         }}
         function onExperiences_changed() {{
@@ -7054,6 +7113,36 @@ ApplicationWindow {{
                         }}
                     }}
                 }}
+            }}
+        }}
+    }}
+
+    Popup {{
+        id: loginSetupPopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, root.width - 32)
+        padding: 20
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {{ color: "{s200}"; border.width: 1; border.color: "{stroke}"; radius: 6 }}
+        contentItem: Column {{
+            spacing: 12
+            Text {{
+                text: "Roblox sign-in needs attention"
+                color: "{text}"; font.family: root.uiFontBold; font.pixelSize: 18
+            }}
+            Text {{
+                width: parent.width
+                text: (studio.login_status || "") + "\\n\\nCreate a Roblox OAuth 2.0 app in the Creator Dashboard, add the required permissions, then enter its client_id and client_secret in the config file."
+                color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }}
+            Row {{
+                spacing: 8
+                Item {{ Layout.fillWidth: true }}
+                Button {{ text: "Close"; onClicked: loginSetupPopup.close() }}
+                Button {{ text: "Open OAuth config"; onClicked: {{ loginSetupPopup.close(); studio.open_oauth_config() }} }}
             }}
         }}
     }}

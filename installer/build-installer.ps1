@@ -2,7 +2,7 @@ param(
     [string]$Configuration = "release",
     [string]$QtDir = "",
     [string]$WixBin = "",
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.1.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +38,24 @@ Copy-Item $exeSrc (Join-Path $stage "rbx-studio-app.exe") -Force
 # style ignores our dark-theme menu/scrollbar chrome).
 Copy-Item (Join-Path $root "installer\qtquickcontrols2.conf") (Join-Path $stage "qtquickcontrols2.conf") -Force
 Copy-Item (Join-Path $root "assets\*") (Join-Path $stage "assets") -Recurse -Force
+# Bundle DXC: wgpu's D3D12 shader target requires shader model 5.1, which the
+# legacy FXC compiler rejects. These redistributable DLLs are shipped by the SDK.
+$dxcCandidates = @()
+if ($env:WindowsSdkDir) {
+    $sdkDir = $env:WindowsSdkDir
+    $dxcCandidates += Join-Path $sdkDir "Redist\D3D\x64"
+    if ($env:WindowsSDKVersion) {
+        $sdkVersion = $env:WindowsSDKVersion.TrimEnd('\\')
+        $dxcCandidates += Join-Path $sdkDir "bin\$sdkVersion\x64"
+    }
+}
+$dxcCandidates += "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64"
+$dxcDir = $dxcCandidates | Where-Object {
+    (Test-Path (Join-Path $_ "dxcompiler.dll")) -and (Test-Path (Join-Path $_ "dxil.dll"))
+} | Select-Object -First 1
+if (!$dxcDir) { throw "DXC runtime (dxcompiler.dll and dxil.dll) not found. Install the Windows SDK with D3D redistributables." }
+Copy-Item (Join-Path $dxcDir "dxcompiler.dll") $stage -Force
+Copy-Item (Join-Path $dxcDir "dxil.dll") $stage -Force
 # Secrets/credentials are per-user and must not be bundled
 if (Test-Path (Join-Path $stage "assets\..\secrets")) { }
 

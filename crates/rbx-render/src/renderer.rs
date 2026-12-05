@@ -109,10 +109,7 @@ impl ViewportRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let width = width.max(1);
         let height = height.max(1);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+        let instance = wgpu::Instance::new(crate::instance_descriptor());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,

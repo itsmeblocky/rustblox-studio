@@ -485,10 +485,7 @@ fn apply_drag(st: &mut EmbeddedState, x: f32, y: f32) {
 
 #[cfg(windows)]
 fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
+    let instance = wgpu::Instance::new(crate::instance_descriptor());
     let target = win::HwndTarget { hwnd };
     let surface: wgpu::Surface<'static> =
         unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&target)?) }

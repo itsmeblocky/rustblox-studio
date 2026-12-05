@@ -63,8 +63,8 @@ jobs:
       - name: Package portable build
         shell: pwsh
         run: |
-          $name = "RustbloxStudio-${{ steps.vars.outputs.version }}-windows-x64.exe"
-          Copy-Item "target\release\rbx-studio-app.exe" "installer\out\$name"
+          $name = "RustbloxStudio-${{ steps.vars.outputs.version }}-windows-x64-portable.zip"
+          Compress-Archive -Path "installer\staging\*" -DestinationPath "installer\out\$name" -Force
           Get-ChildItem installer\out | Format-Table Name, Length
 
       - name: Publish GitHub Release

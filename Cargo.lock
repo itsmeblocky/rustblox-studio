@@ -2401,7 +2401,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rbx-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "glam",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "rbx-player"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "rbx-core",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "rbx-render"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "rbx-script"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "mlua",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "rbx-studio"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "rbx-studio-app"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
