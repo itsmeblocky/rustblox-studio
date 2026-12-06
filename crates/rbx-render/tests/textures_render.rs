@@ -29,33 +29,43 @@ fn centre_pixel(rgba: &[u8], w: usize, h: usize) -> [u8; 4] {
 }
 
 #[test]
-fn baseplate_has_visible_stud_detail() {
+fn cached_roblox_material_map_is_used() {
     let Some(mut renderer) = renderer() else { return };
-    // A flat plastic slab: with textures off this renders a single flat colour.
+    let dir = std::env::temp_dir().join(format!("rustblox-material-map-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create material cache");
+    let texture_id = rbx_render::materials::color_texture_id("Grass").expect("Grass map id");
+    let path = dir.join(format!("{texture_id}.png"));
+    let mut img = image::RgbaImage::new(8, 8);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let value = if (x + y) % 2 == 0 { 245 } else { 20 };
+        *pixel = image::Rgba([value, value, value, 255]);
+    }
+    img.save(&path).expect("write cached material map");
+
+    let mut part = Part::default();
+    part.name = "Grass slab".to_string();
+    part.size = Vector3::new(40.0, 1.0, 40.0);
+    part.color = [1.0, 1.0, 1.0];
+    part.material = "Grass".to_string();
     let mut scene = Scene::default();
-    scene.parts = vec![Part {
-        name: "Slab".to_string(),
-        position: Vector3::new(0.0, 0.0, 0.0),
-        size: Vector3::new(40.0, 1.0, 40.0),
-        color: [0.5, 0.5, 0.5],
-        ..Part::default()
-    }];
+    scene.parts = vec![part];
     renderer.upload_scene(&scene);
 
     let mut camera = Camera::default();
-    camera.focus = glam::Vec3::new(0.0, 0.0, 0.0);
-    camera.pitch = 1.35; // looking almost straight down at the slab
+    camera.focus = glam::Vec3::ZERO;
+    camera.pitch = 1.35;
     camera.distance = 26.0;
     let lighting = LightingState::default();
-    let rgba = renderer
-        .render_to_rgba(&camera, &lighting)
-        .expect("render");
-
-    let spread = luma_spread(&rgba);
+    let without_map = renderer.render_to_rgba(&camera, &lighting).expect("baseline render");
+    renderer.set_material_textures_dir(Some(dir.clone()));
+    let with_map = renderer.render_to_rgba(&camera, &lighting).expect("textured render");
+    let baseline_spread = luma_spread(&without_map);
+    let mapped_spread = luma_spread(&with_map);
     assert!(
-        spread > 1.0,
-        "expected stud texture detail on the slab, got luminance spread {spread:.3}"
+        mapped_spread > baseline_spread + 2.0,
+        "cached Roblox material map should add texture detail: baseline {baseline_spread:.3}, mapped {mapped_spread:.3}"
     );
+    std::fs::remove_dir_all(dir).expect("remove material cache");
 }
 
 #[test]

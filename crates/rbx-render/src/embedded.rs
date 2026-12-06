@@ -223,6 +223,7 @@ impl EmbeddedViewport {
     pub fn set_material_textures_dir(&self, dir: Option<std::path::PathBuf>) {
         self.shared.update(|st| {
             st.material_textures_dir = dir;
+            st.scene_dirty = true;
         });
     }
 

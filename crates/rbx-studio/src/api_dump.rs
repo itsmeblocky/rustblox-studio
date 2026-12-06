@@ -167,40 +167,30 @@ impl ReflectionDatabase {
     }
 
     /// Superclass chain from `class` up to root (inclusive of class).
-    pub fn ancestry(&self, class: &str) -> Vec<&str> {
+    pub fn ancestry<'a>(&'a self, class: &'a str) -> Vec<&'a str> {
         let mut out = Vec::new();
-        let mut cur = class.to_string();
+        let mut current = class;
         let mut seen = std::collections::HashSet::new();
-        while !cur.is_empty() && seen.insert(cur.clone()) {
-            out.push(cur.clone());
-            let Some(c) = self.class(&cur) else { break };
-            if c.superclass.is_empty() || c.superclass == "<<<ROOT>>>" {
+        while !current.is_empty() && seen.insert(current) {
+            out.push(current);
+            let Some(record) = self.class(current) else { break };
+            if record.superclass.is_empty() || record.superclass == "<<<ROOT>>>" {
                 break;
             }
-            cur = c.superclass.clone();
-        }
-        // Return as references into nothing stable; better return Strings/owned names.
-        // We'll expose ancestry_names instead.
-        Vec::new()
-    }
-
-    pub fn ancestry_names(&self, class: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = class.to_string();
-        let mut seen = std::collections::HashSet::new();
-        while !cur.is_empty() && seen.insert(cur.clone()) {
-            out.push(cur.clone());
-            let Some(c) = self.class(&cur) else { break };
-            if c.superclass.is_empty() || c.superclass == "<<<ROOT>>>" {
-                break;
-            }
-            cur = c.superclass.clone();
+            current = &record.superclass;
         }
         out
     }
 
+    pub fn ancestry_names(&self, class: &str) -> Vec<String> {
+        self.ancestry(class)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
     pub fn is_a(&self, class: &str, ancestor: &str) -> bool {
-        self.ancestry_names(class).iter().any(|n| n == ancestor)
+        self.ancestry(class).iter().any(|name| *name == ancestor)
     }
 
     /// All properties for a class, including inherited. Derived-class members win
@@ -209,10 +199,10 @@ impl ReflectionDatabase {
     /// from base to derived so derived overrides, then sort by (category, name).
     pub fn properties_for_class(&self, class: &str, include_hidden: bool, include_deprecated: bool) -> Vec<ResolvedProperty> {
         let mut map: HashMap<String, ResolvedProperty> = HashMap::new();
-        let mut chain = self.ancestry_names(class);
+        let mut chain = self.ancestry(class);
         chain.reverse(); // base -> derived
         for cls_name in chain {
-            let Some(cls) = self.class(&cls_name) else { continue };
+            let Some(cls) = self.class(cls_name) else { continue };
             for m in &cls.members {
                 if m.member_type != "Property" {
                     continue;
@@ -248,7 +238,7 @@ impl ReflectionDatabase {
                         not_browsable: has("NotBrowsable"),
                         can_save,
                         can_load,
-                        origin_class: cls_name.clone(),
+                        origin_class: cls_name.to_string(),
                     },
                 );
             }
@@ -315,5 +305,49 @@ impl ReflectionDatabase {
             },
             _ => format!("<{}:{}>", vt.category, vt.name),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiDump, ReflectionDatabase};
+
+    #[test]
+    fn ancestry_returns_class_and_superclasses() {
+        let dump: ApiDump = serde_json::from_str(
+            r#"{
+                "Classes": [
+                    {
+                        "Name": "BasePart",
+                        "Superclass": "Instance",
+                        "Members": [{
+                            "MemberType": "Property",
+                            "Name": "Transparency",
+                            "Category": "Appearance",
+                            "ValueType": {"Category": "Primitive", "Name": "float"}
+                        }]
+                    },
+                    {"Name": "Part", "Superclass": "BasePart"},
+                    {"Name": "Instance", "Superclass": "<<<ROOT>>>"},
+                    {"Name": "LoopA", "Superclass": "LoopB"},
+                    {"Name": "LoopB", "Superclass": "LoopA"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let db = ReflectionDatabase::from_dump(dump);
+
+        assert_eq!(db.ancestry("Part"), vec!["Part", "BasePart", "Instance"]);
+        assert!(db.is_a("Part", "Instance"));
+        assert!(!db.is_a("BasePart", "Part"));
+        assert_eq!(db.ancestry("MissingClass"), vec!["MissingClass"]);
+        assert_eq!(db.ancestry("LoopA"), vec!["LoopA", "LoopB"]);
+
+        let properties = db.properties_for_class("Part", false, false);
+        let inherited = properties
+            .iter()
+            .find(|property| property.name == "Transparency")
+            .unwrap();
+        assert_eq!(inherited.origin_class, "BasePart");
     }
 }

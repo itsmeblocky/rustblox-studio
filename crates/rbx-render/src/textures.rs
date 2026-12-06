@@ -152,18 +152,14 @@ impl TextureBank {
             material_cache_paths: HashMap::new(),
             loaded: 0,
         };
-        let neutral = solid_rgba(128, 128, 128, 255);
-        // Layer 0: generic fallback. Then one procedural layer per material.
-        let fallback = procedural_pattern("SmoothPlastic");
-        upload_layer(queue, &bank.texture, bank.mips, 0, &fallback);
-        upload_layer(queue, &bank.metal_texture, bank.mips, 0, &neutral);
-        upload_layer(queue, &bank.rough_texture, bank.mips, 0, &neutral);
-        for (i, m) in materials::MATERIALS.iter().enumerate() {
-            let layer = (i as u32) + 1;
-            let rgba = procedural_pattern(m.name);
-            upload_layer(queue, &bank.texture, bank.mips, layer, &rgba);
-            upload_layer(queue, &bank.metal_texture, bank.mips, layer, &neutral);
-            upload_layer(queue, &bank.rough_texture, bank.mips, layer, &neutral);
+        let neutral_color = solid_rgba(255, 255, 255, 255);
+        let neutral_pbr = solid_rgba(128, 128, 128, 255);
+        // Without a real Roblox material map, preserve the part's own color and
+        // use neutral PBR values instead of synthesizing surface patterns.
+        for layer in 0..material_layers() {
+            upload_layer(queue, &bank.texture, bank.mips, layer, &neutral_color);
+            upload_layer(queue, &bank.metal_texture, bank.mips, layer, &neutral_pbr);
+            upload_layer(queue, &bank.rough_texture, bank.mips, layer, &neutral_pbr);
         }
         let _ = device;
         bank
@@ -193,9 +189,9 @@ impl TextureBank {
         Some(layer)
     }
 
-    /// Try to replace a material's procedural layers with cached Roblox texture maps
-    /// (color, metalness, roughness). `textures_dir` points at the asset cache `textures/`
-    /// folder (files named `<id>.<ext>`). Returns true if any real map was uploaded.
+    /// Upload cached Roblox material maps (color, metalness, roughness).
+    /// `textures_dir` points at the asset cache `textures/` folder (files named
+    /// `<id>.<ext>`). Missing maps remain neutral rather than being fabricated.
     pub fn ensure_material_texture(
         &mut self,
         queue: &wgpu::Queue,
@@ -377,180 +373,4 @@ fn load_image_layer(path: &Path) -> Option<Vec<u8>> {
     };
     let img = img.resize_exact(TEX_SIZE, TEX_SIZE, image::imageops::FilterType::Triangle);
     Some(img.to_rgba8().into_raw())
-}
-
-// ---------------------------------------------------------------------------
-// Procedural material patterns (grayscale detail that multiplies part colour)
-// ---------------------------------------------------------------------------
-
-fn procedural_pattern(name: &str) -> Vec<u8> {
-    let n = TEX_SIZE as usize;
-    let mut out = vec![255u8; n * n * 4];
-    let mut put = |x: usize, y: usize, v: f32| {
-        let i = (y * n + x) * 4;
-        let c = (v.clamp(0.0, 1.0) * 255.0) as u8;
-        out[i] = c;
-        out[i + 1] = c;
-        out[i + 2] = c;
-        out[i + 3] = 255;
-    };
-    let cell = 64usize; // 4x4 pattern repeats per tile
-    for y in 0..n {
-        for x in 0..n {
-            let fx = x as f32;
-            let fy = y as f32;
-            let v = match name {
-                "Plastic" => studs(fx, fy, cell),
-                "SmoothPlastic" => 0.985 + noise2(x, y, 5) * 0.015,
-                "Slate" | "Rock" | "Basalt" | "Limestone" | "Sandstone" => {
-                    0.62 + noise2(x, y, 24) * 0.34 + noise2(x, y, 6) * 0.06
-                }
-                "Concrete" | "Asphalt" | "Pavement" | "Cement" => {
-                    0.80 + noise2(x, y, 40) * 0.14 + blotch(x, y) * 0.06
-                }
-                "Brick" | "ClayRoofTiles" | "RoofShingles" => brick(fx, fy, cell),
-                "Wood" | "WoodPlanks" => wood(fx, fy, cell),
-                "Grass" | "LeafyGrass" | "Ground" => {
-                    0.55 + noise2(x, y, 8) * 0.38 + noise2(x, y, 2) * 0.07
-                }
-                "Sand" | "Snow" | "Mud" | "Salt" | "Glacier" => 0.86 + noise2(x, y, 60) * 0.12,
-                "Metal" | "DiamondPlate" | "CorrodedMetal" | "Foil" => diamond_plate(fx, fy, cell),
-                "Fabric" | "Carpet" | "Leather" => fabric(fx, fy),
-                "Marble" | "CeramicTiles" | "Plaster" => marble(fx, fy),
-                "Cobblestone" | "Pebble" => cobble(fx, fy, cell),
-                "Ice" | "Glass" => 0.90 + noise2(x, y, 12) * 0.10,
-                "Granite" => 0.68 + noise2(x, y, 20) * 0.22 + noise2(x, y, 5) * 0.10,
-                "Neon" | "ForceField" => 1.0,
-                "Cardboard" => 0.82 + noise2(x, y, 14) * 0.10 + ((fx * 0.4).sin() * 0.03),
-                "Rubber" | "CrackedLava" => 0.78 + noise2(x, y, 18) * 0.18,
-                _ => 0.97 + noise2(x, y, 3) * 0.03,
-            };
-            put(x, y, v);
-        }
-    }
-    out
-}
-
-/// Deterministic 0..1 value noise from integer coordinates.
-fn hash2(x: i32, y: i32, salt: i32) -> f32 {
-    let mut h = (x.wrapping_mul(374761393))
-        .wrapping_add(y.wrapping_mul(668265263))
-        .wrapping_add(salt.wrapping_mul(2_147_483_647));
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
-}
-
-/// Smooth-interpolated value noise at a given cell size (in pixels).
-fn noise2(x: usize, y: usize, scale: i32) -> f32 {
-    let scale = scale.max(1);
-    let fx = x as f32 / scale as f32;
-    let fy = y as f32 / scale as f32;
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let tx = smooth(fx - x0 as f32);
-    let ty = smooth(fy - y0 as f32);
-    let a = hash2(x0, y0, scale);
-    let b = hash2(x0 + 1, y0, scale);
-    let c = hash2(x0, y0 + 1, scale);
-    let d = hash2(x0 + 1, y0 + 1, scale);
-    let top = a + (b - a) * tx;
-    let bottom = c + (d - c) * tx;
-    top + (bottom - top) * ty
-}
-
-fn smooth(t: f32) -> f32 {
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn blotch(x: usize, y: usize) -> f32 {
-    noise2(x, y, 90) * noise2(x, y, 33)
-}
-
-/// Classic plastic studs: beveled square tiles with a raised round stud.
-fn studs(fx: f32, fy: f32, cell: usize) -> f32 {
-    let c = cell as f32;
-    let cx = fx % c - c * 0.5;
-    let cy = fy % c - c * 0.5;
-    let r = (cx * cx + cy * cy).sqrt() / c;
-    let edge = (cx.abs().max(cy.abs())) / (c * 0.5);
-    let tile = if edge > 0.94 { 0.86 } else { 0.95 };
-    if r < 0.30 {
-        let hx = cx / c + 0.16;
-        let hy = cy / c + 0.16;
-        let shade = 1.0 - (hx * hx + hy * hy) * 3.4;
-        (0.93 + shade.clamp(-0.16, 0.07)).max(0.78)
-    } else if r < 0.34 {
-        0.74
-    } else {
-        tile
-    }
-}
-
-fn brick(fx: f32, fy: f32, cell: usize) -> f32 {
-    let h = cell as f32 * 0.5;
-    let w = cell as f32;
-    let row = (fy / h).floor();
-    let offset = if (row as i32) % 2 == 0 { 0.0 } else { w * 0.5 };
-    let bx = ((fx + offset) % w) / w;
-    let by = (fy % h) / h;
-    let mortar = bx < 0.04 || bx > 0.96 || by < 0.08 || by > 0.92;
-    if mortar {
-        0.52 + noise2(fx as usize, fy as usize, 4) * 0.08
-    } else {
-        0.80 + noise2(fx as usize, fy as usize, 8) * 0.16
-    }
-}
-
-fn wood(fx: f32, fy: f32, cell: usize) -> f32 {
-    let plank = cell as f32;
-    let py = (fy % plank) / plank;
-    let gap = py < 0.05 || py > 0.95;
-    let grain = ((fx * 0.11).sin() * 0.5 + 0.5) * 0.12;
-    if gap {
-        0.55
-    } else {
-        0.82 + grain + noise2(fx as usize, fy as usize, 5) * 0.08
-    }
-}
-
-fn diamond_plate(fx: f32, fy: f32, cell: usize) -> f32 {
-    let c = cell as f32 * 0.5;
-    let lx = fx % c - c * 0.5;
-    let ly = fy % c - c * 0.5;
-    let d = (lx.abs() + ly.abs()) / c;
-    let brushed = noise2(fx as usize, fy as usize, 2) * 0.06;
-    if (0.18..0.30).contains(&d) {
-        0.98 - brushed
-    } else {
-        0.80 + brushed
-    }
-}
-
-fn fabric(fx: f32, fy: f32) -> f32 {
-    let weave_x = ((fx * 1.6).sin() * 0.5 + 0.5) * 0.10;
-    let weave_y = ((fy * 1.6).sin() * 0.5 + 0.5) * 0.10;
-    0.80 + weave_x + weave_y
-}
-
-fn marble(fx: f32, fy: f32) -> f32 {
-    let x = fx as usize;
-    let y = fy as usize;
-    let vein = ((fx * 0.05 + noise2(x, y, 40) * 6.0).sin() * 0.5 + 0.5).powf(6.0);
-    0.98 - vein * 0.35
-}
-
-fn cobble(fx: f32, fy: f32, cell: usize) -> f32 {
-    let c = cell as f32;
-    let gx = fx / c;
-    let gy = fy / c;
-    let jitter_x = hash2(gx as i32, gy as i32, 11) * 0.35;
-    let jitter_y = hash2(gx as i32, gy as i32, 17) * 0.35;
-    let dx = gx.fract() - 0.5 - jitter_x * 0.2;
-    let dy = gy.fract() - 0.5 - jitter_y * 0.2;
-    let r = (dx * dx + dy * dy).sqrt();
-    if r > 0.42 {
-        0.42
-    } else {
-        0.74 + (0.42 - r) * 0.4 + noise2(fx as usize, fy as usize, 6) * 0.06
-    }
 }

@@ -60,6 +60,7 @@ struct LightingUniform {
 
 struct PreparedPart {
     mesh: MeshData,
+    material: String,
     aabb: Aabb,
     center: glam::Vec3,
     radius: f32,
@@ -76,6 +77,7 @@ pub struct ViewportRenderer {
     light_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     textures: crate::textures::TextureBank,
+    material_textures_dir: Option<std::path::PathBuf>,
     // MSAA color target (sample_count may be 1)
     msaa_texture: wgpu::Texture,
     msaa_view: wgpu::TextureView,
@@ -222,6 +224,7 @@ impl ViewportRenderer {
         Ok(Self {
             device, queue, pipeline, bind_group_layout, shader,
             camera_buffer, light_buffer, bind_group, textures,
+            material_textures_dir: None,
             msaa_texture, msaa_view, resolve_texture, resolve_view,
             depth_texture, depth_view,
             readback_buffer, readback_padded_bytes_per_row,
@@ -247,6 +250,10 @@ impl ViewportRenderer {
     }
 
     pub fn aa_mode(&self) -> AaMode { self.aa_mode }
+
+    pub fn set_material_textures_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.material_textures_dir = dir;
+    }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
@@ -285,7 +292,14 @@ impl ViewportRenderer {
             let center = (aabb.min + aabb.max) * 0.5;
             let radius = (aabb.max - aabb.min).length() * 0.5;
             let transparent = part.transparency > 0.001 || part.material.eq_ignore_ascii_case("Glass") || part.material.eq_ignore_ascii_case("ForceField");
-            self.prepared_parts.push(PreparedPart { mesh, aabb, center, radius, transparent });
+            self.prepared_parts.push(PreparedPart {
+                mesh,
+                material: part.material.clone(),
+                aabb,
+                center,
+                radius,
+                transparent,
+            });
         }
         self.frame_index_count = 0;
     }
@@ -371,6 +385,18 @@ impl ViewportRenderer {
         let fog_end = lighting.fog_end;
         let max_dist = if fog_end > lighting.fog_start + 1.0 && fog_end < 90000.0 { (fog_end + 50.0).max(200.0) } else { 100000.0 };
         self.max_draw_distance = max_dist;
+        if let Some(dir) = self.material_textures_dir.clone() {
+            let mut seen = std::collections::HashSet::new();
+            for part in &self.prepared_parts {
+                if seen.insert(part.material.clone()) {
+                    self.textures.ensure_material_texture(
+                        &self.queue,
+                        &part.material,
+                        Some(dir.as_path()),
+                    );
+                }
+            }
+        }
         self.build_visible_geometry(&frustum, camera.position(), max_dist);
 
         let cam_u = CameraUniform {

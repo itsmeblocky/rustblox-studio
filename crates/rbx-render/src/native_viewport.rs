@@ -26,6 +26,7 @@ pub struct ViewportSharedState {
     pub camera: Camera,
     pub lighting: LightingState,
     pub scene: Scene,
+    pub material_textures_dir: Option<std::path::PathBuf>,
     pub scene_dirty: bool,
     pub close: bool,
     pub title_extra: String,
@@ -37,6 +38,7 @@ impl Default for ViewportSharedState {
             camera: Camera::default(),
             lighting: LightingState::default(),
             scene: Scene::default(),
+            material_textures_dir: None,
             scene_dirty: true,
             close: false,
             title_extra: String::new(),
@@ -205,7 +207,13 @@ impl App {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-        let pass = ScenePass::new(&device, &queue, format, config.width, config.height);
+        let mut pass = ScenePass::new(&device, &queue, format, config.width, config.height);
+        let material_textures_dir = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|state| state.material_textures_dir.clone());
+        pass.set_material_textures_dir(material_textures_dir);
 
         self.gpu = Some(GpuState {
             window,

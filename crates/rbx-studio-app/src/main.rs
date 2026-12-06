@@ -250,6 +250,7 @@ struct AsyncState {
     place_result: Option<PendingPlace>,
     /// Incremented whenever an asset reference finishes resolving.
     asset_gen: u64,
+    material_gen: u64,
     /// Asset references waiting for the single background resolver thread.
     asset_jobs: VecDeque<AssetJob>,
     /// Finished resolutions waiting for the GUI thread to attach them.
@@ -539,6 +540,7 @@ struct StudioApp {
     seen_exp: RefCell<u64>,
     seen_place: RefCell<u64>,
     seen_asset: RefCell<u64>,
+    seen_materials: RefCell<u64>,
     seen_update: RefCell<u64>,
     /// Bumped on every place load so late asset results cannot cross places.
     place_epoch: RefCell<u64>,
@@ -619,6 +621,9 @@ struct StudioApp {
                 if !cur.is_empty() { l.technology = rbx_render::LightingTechnology::from_str(&cur); }
                 *self.lighting.borrow_mut() = l;
                 let mut r = ViewportRenderer::new(w, h)?;
+                r.set_material_textures_dir(Some(asset_cache::kind_dir(
+                    asset_cache::Kind::Texture,
+                )));
                 let aa = self.aa_mode.to_string();
                 if !aa.is_empty() { r.set_aa_mode(AaMode::from_str(&aa)); }
                 r.upload_scene(&self.scene.borrow());
@@ -714,6 +719,7 @@ struct StudioApp {
             camera: self.camera.borrow().clone(),
             lighting: self.lighting.borrow().clone(),
             scene: self.scene.borrow().clone(),
+            material_textures_dir: Some(asset_cache::kind_dir(asset_cache::Kind::Texture)),
             scene_dirty: true,
             close: false,
             title_extra: self.lighting_technology.to_string(),
@@ -749,6 +755,9 @@ struct StudioApp {
                 vp.set_camera(self.camera.borrow().clone());
                 vp.set_lighting(self.lighting.borrow().clone());
                 vp.set_scene(self.scene.borrow().clone());
+                vp.set_material_textures_dir(Some(asset_cache::kind_dir(
+                    asset_cache::Kind::Texture,
+                )));
                 *self.embedded_viewport.borrow_mut() = Some(vp);
                 self.viewport_embedded = true;
                 self.viewport_embedded_changed();
@@ -1450,6 +1459,7 @@ struct StudioApp {
                         "OpenCloud: API key {mask} linked. Stored in the OS credential store; project files and logs never contain it."
                     )),
                 );
+                self.start_material_prefetch();
             }
             Err(e) => {
                 let status = format!("Could not link the key: {e}");
@@ -1654,44 +1664,9 @@ struct StudioApp {
     }),
 
     // Best-effort background download of Roblox material texture maps into the
-    // asset cache so the renderer can use Color/Metalness/Roughness (and normal) data.
+    // asset cache so the renderer can use the supported color/metalness/roughness maps.
     prefetch_material_textures: qt_method!(fn prefetch_material_textures(&mut self) {
-        std::thread::spawn(|| {
-            for m in rbx_render::materials::MATERIALS {
-                let ids = [
-                    m.textures.color,
-                    m.textures.normal,
-                    m.textures.metalness,
-                    m.textures.roughness,
-                ];
-                for id_opt in ids {
-                    let Some(id) = id_opt else { continue; };
-                    if asset_cache::find(asset_cache::Kind::Texture, id as i64).is_some() {
-                        continue;
-                    }
-                    match roblox_api::download_asset(id as i64) {
-                        Ok(dl) => {
-                            let ext = asset_cache::ext_for(
-                                asset_cache::Kind::Texture,
-                                &dl.bytes,
-                                &dl.content_type,
-                            );
-                            let _ = asset_cache::store(
-                                asset_cache::Kind::Texture,
-                                id as i64,
-                                ext,
-                                &dl.bytes,
-                                dl.asset_type_id,
-                                &dl.content_type,
-                            );
-                        }
-                        Err(_) => {
-                            // Non-fatal: procedural fallback remains available.
-                        }
-                    }
-                }
-            }
-        });
+        self.start_material_prefetch();
     }),
 }
 
@@ -1702,6 +1677,42 @@ impl StudioApp {
         self.opencloud_mask = QString::from(mask);
         self.opencloud_status = QString::from(status);
         self.opencloud_changed();
+    }
+
+    fn start_material_prefetch(&self) {
+        let shared = self.async_state.clone();
+        std::thread::spawn(move || {
+            for material in rbx_render::materials::MATERIALS {
+                let ids = [
+                    material.textures.color,
+                    material.textures.metalness,
+                    material.textures.roughness,
+                ];
+                for id in ids.into_iter().flatten() {
+                    if asset_cache::find(asset_cache::Kind::Texture, id as i64).is_some() {
+                        continue;
+                    }
+                    if let Ok(download) = roblox_api::download_asset(id as i64) {
+                        let ext = asset_cache::ext_for(
+                            asset_cache::Kind::Texture,
+                            &download.bytes,
+                            &download.content_type,
+                        );
+                        let _ = asset_cache::store(
+                            asset_cache::Kind::Texture,
+                            id as i64,
+                            ext,
+                            &download.bytes,
+                            download.asset_type_id,
+                            &download.content_type,
+                        );
+                    }
+                }
+            }
+            if let Ok(mut state) = shared.lock() {
+                state.material_gen = state.material_gen.wrapping_add(1);
+            }
+        });
     }
 
     /// Queues an asset reference for the background resolver. A single worker
@@ -1874,6 +1885,7 @@ impl StudioApp {
         let seen_insert = *self.seen_insert.borrow();
         let seen_place = *self.seen_place.borrow();
         let seen_asset = *self.seen_asset.borrow();
+        let seen_materials = *self.seen_materials.borrow();
         let snapshot = match self.async_state.lock() {
             Ok(mut state) => {
                 let pending_insert = if state.insert_gen != seen_insert {
@@ -1916,6 +1928,7 @@ impl StudioApp {
                     pending_place,
                     asset_gen,
                     pending_assets,
+                    state.material_gen,
                 )
             }
             Err(_) => return,
@@ -1945,6 +1958,7 @@ impl StudioApp {
             pending_place,
             asset_gen,
             pending_assets,
+            material_gen,
         ) = snapshot;
         if tgen != *self.seen_toolbox.borrow() {
             *self.seen_toolbox.borrow_mut() = tgen;
@@ -1997,6 +2011,11 @@ impl StudioApp {
         }
         if asset_gen != seen_asset {
             *self.seen_asset.borrow_mut() = asset_gen;
+        }
+        if material_gen != seen_materials {
+            *self.seen_materials.borrow_mut() = material_gen;
+            self.push_scene_to_viewports();
+            *self.dirty.borrow_mut() = true;
         }
     }
 

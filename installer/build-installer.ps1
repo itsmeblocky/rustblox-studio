@@ -2,7 +2,7 @@ param(
     [string]$Configuration = "release",
     [string]$QtDir = "",
     [string]$WixBin = "",
-    [string]$Version = "0.1.2"
+    [string]$Version = "0.1.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,17 +15,20 @@ if ([string]::IsNullOrWhiteSpace($QtDir)) {
 $windeploy = Join-Path $QtDir "bin\windeployqt.exe"
 if (!(Test-Path $windeploy)) { throw "windeployqt not found at $windeploy. Set -QtDir or install Qt." }
 
-Write-Host "==> Building rbx-studio-app ($Configuration)"
+Write-Host "==> Building Studio and standalone Player ($Configuration)"
 $env:QTDIR = $QtDir
 $env:PATH = "$(Join-Path $QtDir 'bin');$env:PATH"
 if ($Configuration -eq "release") {
-    cargo build -p rbx-studio-app --release -j 2
-    $exeSrc = Join-Path $root "target\release\rbx-studio-app.exe"
+    cargo build -p rbx-studio-app -p rbx-player --release -j 2
+    $buildDir = Join-Path $root "target\release"
 } else {
-    cargo build -p rbx-studio-app -j 2
-    $exeSrc = Join-Path $root "target\debug\rbx-studio-app.exe"
+    cargo build -p rbx-studio-app -p rbx-player -j 2
+    $buildDir = Join-Path $root "target\debug"
 }
+$exeSrc = Join-Path $buildDir "rbx-studio-app.exe"
+$playerExeSrc = Join-Path $buildDir "rustblox-player.exe"
 if (!(Test-Path $exeSrc)) { throw "Built exe not found: $exeSrc" }
+if (!(Test-Path $playerExeSrc)) { throw "Built Player exe not found: $playerExeSrc" }
 
 $stage = Join-Path $root "installer\staging"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -34,6 +37,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets") | Out-Null
 
 Write-Host "==> Staging executable and assets"
 Copy-Item $exeSrc (Join-Path $stage "rbx-studio-app.exe") -Force
+Copy-Item $playerExeSrc (Join-Path $stage "rustblox-player.exe") -Force
 # Force the customizable Qt Quick Controls Basic style (the native Windows
 # style ignores our dark-theme menu/scrollbar chrome).
 Copy-Item (Join-Path $root "installer\qtquickcontrols2.conf") (Join-Path $stage "qtquickcontrols2.conf") -Force

@@ -107,7 +107,7 @@ fn top_down(camera: &mut Camera) {
 }
 
 #[test]
-fn scene_pass_draws_textured_and_decal_geometry() {
+fn scene_pass_draws_decal_geometry_without_synthetic_materials() {
     let Some(gpu) = gpu() else { return };
 
     // Red decal through the same code path Toolbox image inserts use.
@@ -122,7 +122,7 @@ fn scene_pass_draws_textured_and_decal_geometry() {
     slab.name = "Slab".to_string();
     slab.size = Vector3::new(40.0, 1.0, 40.0);
     slab.color = [0.5, 0.5, 0.5];
-    slab.material = "Plastic".to_string(); // studded pattern
+    slab.material = "Plastic".to_string();
 
     let mut decal_part = Part::default();
     decal_part.name = "Image".to_string();
@@ -147,20 +147,6 @@ fn scene_pass_draws_textured_and_decal_geometry() {
     let i = ((H as usize / 2) * W as usize + W as usize / 2) * 4;
     let px = [rgba[i] as i32, rgba[i + 1] as i32, rgba[i + 2] as i32];
     assert!(px[0] > px[1] + 30 && px[0] > px[2] + 30, "centre pixel {px:?}");
-
-    // A window on the slab away from the decal: studs must modulate the colour.
-    let mut lumas = Vec::new();
-    for y in 90..150usize {
-        for x in 30..110usize {
-            let i = (y * W as usize + x) * 4;
-            lumas.push(
-                0.2126 * rgba[i] as f32 + 0.7152 * rgba[i + 1] as f32 + 0.0722 * rgba[i + 2] as f32,
-            );
-        }
-    }
-    let mean = lumas.iter().sum::<f32>() / lumas.len() as f32;
-    let spread = (lumas.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / lumas.len() as f32).sqrt();
-    assert!(spread > 3.0, "slab luminance spread {spread:.3}");
 
     let _ = std::fs::remove_file(&path);
 }

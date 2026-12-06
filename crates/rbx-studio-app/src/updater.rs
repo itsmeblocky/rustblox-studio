@@ -6,7 +6,8 @@
 //!
 //! * a portable `.exe` is swapped in by a detached `cmd` script that waits for
 //!   this process to exit, copies the new binary over the old one and relaunches;
-//! * an `.msi` is handed to `msiexec` after the same wait.
+//! * an `.msi` is installed quietly by `msiexec` after the same wait, then the app
+//!   is relaunched.
 //!
 //! No credentials are involved: the GitHub API is queried anonymously with an
 //! honest `RustbloxStudio/<version>` user agent.
@@ -50,7 +51,7 @@ pub struct Release {
 pub enum PackageKind {
     /// Portable single `.exe`: self-replace + relaunch.
     Portable,
-    /// Windows Installer package: hand to `msiexec`.
+    /// Windows Installer package: install quietly with `msiexec`.
     Msi,
 }
 
@@ -346,7 +347,7 @@ pub fn install(package: &Path, kind: PackageKind) -> Result<()> {
     let exe = std::env::current_exe().context("locating the running executable")?;
     let script = match kind {
         PackageKind::Portable => portable_script(package, &exe),
-        PackageKind::Msi => msi_script(package),
+        PackageKind::Msi => msi_script(package, &exe),
     };
     let script_path = update_root().join("apply-update.cmd");
     std::fs::create_dir_all(update_root()).ok();
@@ -409,16 +410,40 @@ fn portable_script(package: &Path, target: &Path) -> String {
     )
 }
 
-fn msi_script(package: &Path) -> String {
+fn msi_script(package: &Path, target: &Path) -> String {
+    let exe_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "rbx-studio-app.exe".to_string());
+    let log = update_root().join("msi-install.log");
+    let error = update_root().join("msi-install-error.txt");
     format!(
         "@echo off\r\n\
-         rem Written by Rustblox Studio. Installs the newer MSI after this build exits.\r\n\
+         rem Written by Rustblox Studio. Installs the newer MSI silently after this build exits.\r\n\
          setlocal\r\n\
          ping -n 3 127.0.0.1 >nul\r\n\
-         msiexec /i \"{package}\" /passive /norestart\r\n\
+         :wait_for_studio\r\n\
+         tasklist /FI \"IMAGENAME eq {exe_name}\" 2>nul | find /I \"{exe_name}\" >nul\r\n\
+         if not errorlevel 1 (\r\n\
+         \x20 ping -n 2 127.0.0.1 >nul\r\n\
+         \x20 goto wait_for_studio\r\n\
+         )\r\n\
+         msiexec.exe /i \"{package}\" /qn /norestart /L*v \"{log}\"\r\n\
+         set \"msi_result=%ERRORLEVEL%\"\r\n\
+         if \"%msi_result%\"==\"0\" goto install_succeeded\r\n\
+         if \"%msi_result%\"==\"3010\" goto install_succeeded\r\n\
+         >\"{error}\" echo MSI update failed with exit code %msi_result%. See msi-install.log for details.\r\n\
+         exit /b %msi_result%\r\n\
+         :install_succeeded\r\n\
+         del \"{error}\" >nul 2>&1\r\n\
          del \"{package}\" >nul 2>&1\r\n\
+         start \"\" \"{target}\"\r\n\
          (goto) 2>nul & del \"%~f0\"\r\n",
         package = package.display(),
+        target = target.display(),
+        exe_name = exe_name,
+        log = log.display(),
+        error = error.display(),
     )
 }
 
@@ -488,6 +513,19 @@ mod tests {
         };
         let (_, kind) = pick_asset(&release).unwrap();
         assert_eq!(kind, PackageKind::Msi);
+    }
+
+    #[test]
+    fn msi_update_runs_silently_and_relaunches_after_success() {
+        let script = msi_script(
+            Path::new(r"C:\Users\Tester\AppData\Local\RustbloxStudio\updates\update.msi"),
+            Path::new(r"C:\Program Files\Rustblox Studio\rbx-studio-app.exe"),
+        );
+        assert!(script.contains("msiexec.exe /i \"C:\\Users\\Tester\\AppData\\Local\\RustbloxStudio\\updates\\update.msi\" /qn /norestart"));
+        assert!(!script.contains("/passive"));
+        assert!(script.contains("goto wait_for_studio"));
+        assert!(script.contains("start \"\" \"C:\\Program Files\\Rustblox Studio\\rbx-studio-app.exe\""));
+        assert!(script.contains("msi-install.log"));
     }
 
     #[test]
