@@ -497,8 +497,7 @@ pub fn quick_login(
     const EXCHANGE_URL: &str = "https://auth.roblox.com/v2/login";
     const EXPIRY: Duration = Duration::from_secs(5 * 60);
 
-    let created = post_json_with_csrf(CREATE_URL, &serde_json::json!({}))?
-        .into_json::<Value>()
+    let created = response_json(post_json_with_csrf(CREATE_URL, &serde_json::json!({}))?)
         .context("parsing the Quick Login response")?;
     let code = created
         .get("code")
@@ -538,7 +537,7 @@ pub fn quick_login(
             }
             Err(_) => continue,
         };
-        let value = match status_response.into_json::<Value>() {
+        let value = match response_json(status_response) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -591,7 +590,7 @@ fn post_json_with_csrf(url: &str, body: &Value) -> std::result::Result<ureq::Res
         if let Some(token) = csrf {
             request = request.set("x-csrf-token", token);
         }
-        request.send_json(body.clone())
+        request.send_string(&body.to_string())
     };
 
     match send(None) {
@@ -604,6 +603,13 @@ fn post_json_with_csrf(url: &str, body: &Value) -> std::result::Result<ureq::Res
         }
         result => result,
     }
+}
+
+fn response_json(response: ureq::Response) -> Result<Value> {
+    let text = response
+        .into_string()
+        .context("reading JSON response body")?;
+    serde_json::from_str(&text).context("parsing JSON response")
 }
 
 fn roblosecurity_cookie_from_header(header: &str) -> Option<String> {
@@ -632,9 +638,7 @@ fn fetch_quick_login_identity(cookie: &str) -> Result<QuickLoginSession> {
             }
             other => anyhow!("could not validate the Quick Login session: {other}"),
         })?;
-    let value = response
-        .into_json::<Value>()
-        .context("parsing the signed-in Roblox identity")?;
+    let value = response_json(response).context("parsing the signed-in Roblox identity")?;
     let user_id = value
         .get("id")
         .and_then(Value::as_u64)
