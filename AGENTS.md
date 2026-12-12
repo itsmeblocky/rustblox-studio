@@ -31,7 +31,7 @@ A Rust-native recreation of Roblox Studio with:
 | In-game settings | Provided by `SettingsService` (scriptable) + developer-built GUIs. |
 | `SteamworksService` access | **Server-only** (safety: prevent clients self-granting achievements). |
 | Collaboration | **Built-in Studio GUI feature**, *not* a Luau service. Rendered inside Explorer / Properties / Viewport. |
-| Toolbox / account scope | **Full Toolbox access** via Roblox OAuth (not just owned plugins). |
+| Toolbox / account scope | **Full Toolbox access** via Roblox OAuth (not just owned plugins); optional Roblox Quick Login provides account identity only. |
 | Roblox format | `.rbxl` / `.rbxlx` place files (binary + XML). |
 
 ---
@@ -85,11 +85,18 @@ rustblox-studio/
   (installed via `aqtinstall`, gitignored). Build/run (MSVC host):
   `set QTDIR=.tools\Qt\6.8.3\msvc2022_64` + add `%QTDIR%\bin` to `PATH` (and `QT_PLUGIN_PATH=%QTDIR%\plugins`,
   `QML2_IMPORT_PATH=%QTDIR%\qml` for runtime), then `cargo run -p rbx-studio-app`. Current shell renders
-  menu/ribbon-tab chrome and dock placeholders from extracted data; next: render ribbon groups/controls
-  from `definition.json` with real icons, model docks from `edit.xml`, apply Builder Sans/Studio metrics,
-  and evolve toward exact Qt Widgets/docking chrome as needed for fidelity.
-- **rbx-render**: wgpu renderer — camera, meshes, selection highlights, grid, axis widget. Three
-  front-ends, one draw path (`scene_pass::ScenePass`: pipeline, uniforms, culling/sort, upload, draw):
+  the start page, ribbon tabs/groups/controls from `definition.json` with real icons, and the
+  Explorer/Properties/Toolbox/Output docks around the embedded viewport. The static ribbon controls
+  dispatch through QML `ribbonControl(id)`: transform tools + snapping, inserts (Part/Script/GUI objects),
+  material/colour/texture editing, Group/Lock/Anchor, import, panel visibility, and document-tab
+  back/forward. Tools that are not implemented (Terrain, CSG, animation, debugger, Align, Pivot, Assets,
+  Style Editor, …) print a clear line to the Output panel instead of silently doing nothing. Still to do:
+  model docks from `edit.xml`, DPI-exact Studio metrics, and evolve toward exact Qt Widgets/docking chrome
+  as needed for fidelity.
+- **rbx-render**: renderer — camera, meshes, selection highlights, grid, axis widget. Three
+  front-ends. The **docked/embedded viewport draws through Rook** (`rook-render`, the external
+  renderer package); the QML readback and detached winit front-ends still draw through
+  `scene_pass::ScenePass` (pipeline, uniforms, culling/sort, upload, draw):
   - `renderer::ViewportRenderer` — headless offscreen target + `render_to_rgba` readback. Used by the
     QML `Image` bridge and PNG dumps. Slowest (GPU→CPU readback); now only a fallback.
   - `native_viewport` — detached winit window with its own swapchain on a dedicated thread
@@ -101,7 +108,22 @@ rustblox-studio/
     `studio.viewport_embedded`) positions it over the viewport item, insets the top 34 px so the chips
     row stays clickable, hides it behind the start page / Settings, and stops the readback timer.
     `sync_async` copies the embedded camera/fps back into the shell and drops it on a render-thread
-    error so the QML fallback takes over. `ScenePass` rebuilds meshes only on scene edits.
+    error (logged as `[embedded viewport] stopped: …`) so the QML fallback takes over.
+  - `rook_bridge` — adapter from the editor's `Scene`/`Camera`/`LightingState`/`ToolMode` into
+    `rook_render::Scene`/`Camera`/`Lighting` (no DataModel or physics world). Parts keep their vector
+    index so selection IDs match; `.mesh` files are decoded with `rook_content` and normalised to a unit
+    cube scaled by `Part.size`; decals become `Layer::Image` entries drawn over their part; selection is
+    a Rook `Highlight`; Move/Scale/Rotate gizmos are unlit on-top blocks. It does not draw the editor
+    grid or axis widget yet (those only exist in the `ScenePass` front-ends). Lighting follows Rook's Studio
+    measurements: sun/moon units from `Brightness` (`0.5` per unit by day, `MOON_LIGHT = 0.031` at
+    night), the 15-entry `ClockTime` sky tint, `ColorShift_Top/Bottom` added to the sky colors, and the
+    six skybox faces (Rook order Up, Back, Front, Left, Right, Down) loaded from `insert`'s resolved
+    cache files. `MaterialSet::Legacy`, exposure from `LightingState::exposure_mul()`.
+  - **Rook dependency**: pinned git rev `a018d5a` (`AsyncFinn/rook`, Apache-2.0) with `wgpu` 30 and
+    `rook-glam` (glam 0.33) alongside the editor's own `glam` 0.29. Windows defaults the wgpu instance
+    to **Vulkan** (`WGPU_BACKEND` overrides) because Rook's light-volume compute pipeline fails on DX12
+    (`E_INVALIDARG`); the Win32 surface path needs `Win32WindowHandle.hinstance`. The workspace sets
+    `[profile.dev.package.rook-render] overflow-checks = false` for Rook's 64-bit light mask shift.
   - Camera flight (`camera::Camera::fly` / `fly_input` / `fly_speed`): `W/S` move along the view axis,
     `D/A` strafe towards screen-right/left (`right = cross(look, up)`, matching the view matrix),
     `Q/E` move down/up along world Y, `Shift` = 4× speed. Speed scales with the zoom distance and
@@ -334,8 +356,8 @@ API surface to implement:
 
 ## Roblox OAuth + Toolbox
 
-- **OAuth 2.0 Authorization Code + PKCE**, system browser → loopback callback (`127.0.0.1:<port>`).
-- Store tokens in the OS keychain / Windows Credential Manager. Never log tokens.
+- **OAuth 2.0 Authorization Code + PKCE**, system browser → loopback callback (`127.0.0.1:<port>`), remains the supported path for OAuth scopes and editable experiences.
+- Optional **Quick Login** displays a one-time code for the user to approve in Roblox. The current Roblox `auth-token-service` endpoints are undocumented and return a full Roblox session cookie; keep it separate from OAuth, never log/expose it, and store it only in the OS credential store. Quick Login does not grant OAuth scopes.
 - Scopes (from `secrets/roblox_oauth.json` `scopes`): `openid profile` for identity, plus `universe:read`
   and `universe.place:read` to list the experiences the user granted this app access to and load their
   metadata/thumbnails for editing. There is no OAuth scope that lists all owned universes; access is limited
@@ -346,8 +368,8 @@ API surface to implement:
   (`secrets/*`, `!secrets/.gitignore`). **Never** commit, log, or paste these values; the app reads them
   from disk at runtime only.
 - **Anti-impersonation rule**: never spoof the Roblox Studio client (headers/fingerprint/UA) to obtain a
-  session. Public endpoints are called anonymously with an honest `RustbloxStudio/0.1` User-Agent;
-  identity goes through official OAuth.
+  session. Requests use an honest `RustbloxStudio/0.1` User-Agent. OAuth identity uses the official OAuth
+  flow; Quick Login is a separate user-approved flow using Roblox's undocumented auth-token endpoints.
 - **Toolbox UI**: browse/search Models, Plugins, Audio, Images, Meshes; thumbnails + metadata; "Insert"
   drops instances into the Explorer/workspace. Owned/favorites tabs when signed in.
 - **Plugin library**: fetch owned `Plugin` assets, "Install" → download `.rbxm` → load via plugin loader.
@@ -361,6 +383,10 @@ API surface to implement:
   `http://localhost:53682/callback` → `oauth/v1/token` → `oauth/v1/userinfo`. The refresh token and
   identity are stored in the **Windows Credential Manager** (`RustbloxStudio/RobloxOAuth`); access tokens
   stay in memory. `secrets/roblox_oauth.json` supplies client id/secret/redirect URI/scopes.
+- Quick Login runs on a worker thread, shows/polls a five-minute code through Roblox's undocumented
+  auth-token-service endpoints, and stores the returned session cookie separately in Windows Credential
+  Manager (`RustbloxStudio/RobloxQuickLogin`). Quick Login restores account identity but does not provide
+  OAuth grants for the editable-experiences view.
 - **Experiences (editable games, Start page)**: `list_experiences` refreshes the session, calls
   `POST https://apis.roblox.com/oauth/v1/token/resources` (form `token`/`client_id`/`client_secret`,
   requires `universe:read`) to read `resource_infos[].resources.universe.ids` (only experiences granted at
@@ -428,7 +454,9 @@ API surface to implement:
   Marble, Granite, Brick, Cobblestone, Neon) at 256² plus 48 dynamic decal slots, full mip chains and
   anisotropic filtering. The shader samples triplanar at `MATERIAL_UV_SCALE = 0.25` (≈1 stud spacing) and
   alpha-blends the decal over the base colour — the white baseplate now reads as studded plastic.
-- **Tests** (`cargo test --workspace`): `rbx-render/tests/textures_render.rs` (stud detail on a slab +
+- **Tests** (`cargo test --workspace`): `rbx-render/src/rook_bridge.rs` (`a_red_baseplate_renders_through_rook`
+  renders the editor scene through Rook's pipeline offscreen and checks a red frame at the centre — the
+  embedded front-end's draw path), `rbx-render/tests/textures_render.rs` (stud detail on a slab +
   red decal at frame centre), `scene_pass.rs` (the real `ScenePass` pipeline: textured slab variance +
   decal red centre), `mesh_geometry.rs` (a `.mesh` quad normalizes to the part's box); `asset_cache` unit
   tests cover extension sniffing; `insert` unit tests cover the audio/image/mesh converters and the
@@ -453,9 +481,10 @@ API surface to implement:
   linked Open Cloud API key whose account can access that place (`legacy-asset:manage`, entitlement rules).
 
 ### ⚠️ Known risk
-Roblox's OAuth scopes may **not** grant Toolbox/asset-download access. If so, the alternative is Open Cloud
-API keys, or a `.ROBLOSECURITY`-style session (ToS-sensitive, brittle). **Validate OAuth scope reality
-before committing to this feature.**
+Roblox's OAuth scopes may **not** grant Toolbox/asset-download access. If so, Open Cloud API keys remain
+preferred. Quick Login was added as an optional account-identity path, but its undocumented endpoints and
+session-cookie result are ToS-sensitive and brittle; do not treat it as OAuth or use the cookie to bypass
+Roblox permissions.
 
 ---
 

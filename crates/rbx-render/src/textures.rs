@@ -132,7 +132,7 @@ impl TextureBank {
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: 8,
             ..Default::default()
         });
@@ -289,7 +289,7 @@ fn upload_layer(queue: &wgpu::Queue, target: &wgpu::Texture, mips: u32, layer: u
     let mut size = TEX_SIZE;
     for level in 0..mips {
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: target,
                 mip_level: level,
                 origin: wgpu::Origin3d {
@@ -300,7 +300,7 @@ fn upload_layer(queue: &wgpu::Queue, target: &wgpu::Texture, mips: u32, layer: u
                 aspect: wgpu::TextureAspect::All,
             },
             &level_data,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(size * 4),
                 rows_per_image: Some(size),

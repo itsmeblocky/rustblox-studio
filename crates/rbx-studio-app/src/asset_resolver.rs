@@ -299,6 +299,9 @@ pub fn attach(
             Kind::Texture => {
                 if is_target || texture_match {
                     part.decal = Some(file.to_string());
+                    if part.decal_face.is_none() {
+                        part.decal_face = Some("Top".to_string());
+                    }
                     updated += 1;
                 }
             }

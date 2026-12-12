@@ -3,7 +3,6 @@
 
 use crate::camera::Camera;
 use crate::lighting::LightingState;
-use crate::scene_pass::ScenePass;
 use crate::tools::{self, Axis, DragState, SnapSettings, ToolMode};
 use anyhow::{anyhow, Context, Result};
 use glam::{Mat3, Vec3};
@@ -140,6 +139,7 @@ impl EmbeddedViewport {
             .name("rbx-embedded-viewport".to_string())
             .spawn(move || {
                 if let Err(e) = render_loop(Arc::clone(&shared_thread), hwnd) {
+                    eprintln!("[embedded viewport] render thread stopped: {e:#}");
                     if let Ok(mut st) = shared_thread.state.lock() {
                         st.error = Some(format!("{e:#}"));
                         st.visible = false;
@@ -206,11 +206,19 @@ impl EmbeddedViewport {
     }
 
     pub fn set_camera(&self, camera: Camera) {
-        self.shared.update(|st| st.camera = camera);
+        self.shared.update(|st| {
+            st.camera = camera;
+            if st.tool != ToolMode::Select {
+                st.scene_dirty = true;
+            }
+        });
     }
 
     pub fn set_lighting(&self, lighting: LightingState) {
-        self.shared.update(|st| st.lighting = lighting);
+        self.shared.update(|st| {
+            st.lighting = lighting;
+            st.scene_dirty = true;
+        });
     }
 
     pub fn set_scene(&self, scene: Scene) {
@@ -228,7 +236,10 @@ impl EmbeddedViewport {
     }
 
     pub fn set_tool(&self, tool: &str) {
-        self.shared.update(|st| st.tool = ToolMode::from_str(tool));
+        self.shared.update(|st| {
+            st.tool = ToolMode::from_str(tool);
+            st.scene_dirty = true;
+        });
     }
 
     pub fn set_snap(&self, enabled: bool, move_step: f32, rotate_deg: f32, scale_step: f32) {
@@ -247,6 +258,7 @@ impl EmbeddedViewport {
             st.selected = index;
             st.selected_name = name;
             st.selection_rev = st.selection_rev.wrapping_add(1);
+            st.scene_dirty = true;
         });
     }
 
@@ -488,27 +500,29 @@ fn apply_drag(st: &mut EmbeddedState, x: f32, y: f32) {
 fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
     let instance = wgpu::Instance::new(crate::instance_descriptor());
     let target = win::HwndTarget { hwnd };
-    let surface: wgpu::Surface<'static> =
-        unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&target)?) }
-            .context("create wgpu surface for the embedded viewport")?;
+    // wgpu 30's `SurfaceTargetUnsafe::from_window` drops the display handle, so
+    // pass both raw handles explicitly.
+    let raw_target = {
+        use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+        wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(target.display_handle()?.as_raw()),
+            raw_window_handle: target.window_handle()?.as_raw(),
+        }
+    };
+    let surface: wgpu::Surface<'static> = unsafe { instance.create_surface_unsafe(raw_target) }
+        .context("create wgpu surface for the embedded viewport")?;
 
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: Some(&surface),
         force_fallback_adapter: false,
+        ..Default::default()
     }))
     .context("no adapter for the embedded viewport surface")?;
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("rbx-embedded"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(
+        adapter.request_device(&rook_render::Renderer::device_descriptor(&adapter)),
+    )
     .context("create device for the embedded viewport")?;
 
     let caps = surface.get_capabilities(&adapter);
@@ -526,6 +540,7 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
         width: 1,
         height: 1,
         present_mode,
@@ -534,9 +549,26 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
         desired_maximum_frame_latency: 2,
     };
 
-    let mut pass = ScenePass::new(&device, &queue, format, 1, 1);
-    if let Ok(st) = shared.state.lock() {
-        pass.set_material_textures_dir(st.material_textures_dir.clone());
+    let mut rook_renderer = rook_render::Renderer::new(
+        &adapter,
+        device.clone(),
+        queue.clone(),
+        format,
+    );
+    rook_renderer.size_targets(1, 1);
+    let initial_state = shared.state.lock().ok().map(|st| {
+        (st.scene.clone(), st.lighting.clone(), st.selected, st.tool)
+    });
+    let (initial_rook_scene, initial_images) = initial_state
+        .as_ref()
+        .map(|(scene, lighting, selected, tool)| {
+            crate::rook_bridge::scene(scene, lighting, *selected, *tool)
+        })
+        .unwrap_or_default();
+    rook_renderer.take_images(initial_images);
+    rook_renderer.set_scene(&initial_rook_scene);
+    if let Ok(mut st) = shared.state.lock() {
+        st.scene_dirty = false;
     }
     let mut sized = false;
     let mut fps_window = Instant::now();
@@ -545,7 +577,7 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
 
     loop {
         let hover = win::cursor_over(hwnd);
-        let (width, height, scene_dirty) = {
+        let (width, height) = {
             let mut st = shared.state.lock().unwrap();
             while !((st.visible && st.repaint) || st.close) {
                 let armed = st.visible && hover;
@@ -560,44 +592,56 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
             }
             if st.close { break; }
             st.repaint = false;
-            (st.width.max(1), st.height.max(1), st.scene_dirty)
+            (st.width.max(1), st.height.max(1))
         };
 
-        let (scene, mat_dir, sel, tool) = shared
+        let (scene, lighting, sel, tool, camera, dirty) = shared
             .state
             .lock()
             .map(|mut st| {
                 let dirty = st.scene_dirty;
-                if dirty { st.scene_dirty = false; }
-                (st.scene.clone(), st.material_textures_dir.clone(), st.selected, st.tool)
+                st.scene_dirty = false;
+                (
+                    st.scene.clone(),
+                    st.lighting.clone(),
+                    st.selected,
+                    st.tool,
+                    st.camera.clone(),
+                    dirty,
+                )
             })
-            .unwrap_or((Scene::default(), None, None, ToolMode::Select));
-        if scene_dirty {
-            pass.set_material_textures_dir(mat_dir);
-            pass.set_scene(&scene);
+            .unwrap_or((
+                Scene::default(),
+                LightingState::default(),
+                None,
+                ToolMode::Select,
+                Camera::default(),
+                false,
+            ));
+        if dirty {
+            let (next_scene, images) =
+                crate::rook_bridge::scene(&scene, &lighting, sel, tool);
+            rook_renderer.take_images(images);
+            rook_renderer.set_scene(&next_scene);
         }
-        pass.set_tool_overlay(sel, tool);
 
         if !sized || config.width != width || config.height != height {
             config.width = width;
             config.height = height;
             surface.configure(&device, &config);
-            pass.resize(&device, width, height);
+            rook_renderer.size_targets(width, height);
             sized = true;
         }
 
-        let (camera, lighting) = {
-            let st = shared.state.lock().unwrap();
-            (st.camera.clone(), st.lighting.clone())
-        };
-
         match surface.get_current_texture() {
-            Ok(frame) => {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 let view = frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                pass.draw(&device, &queue, &view, &camera, &lighting);
-                frame.present();
+                let rook_camera = crate::rook_bridge::camera(&camera);
+                rook_renderer.render(&view, width, height, &rook_camera);
+                queue.present(frame);
                 fps_frames += 1;
                 let elapsed = fps_window.elapsed();
                 if elapsed >= Duration::from_millis(500) {
@@ -610,12 +654,13 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
                     fps_frames = 0;
                 }
             }
-            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&device, &config);
-                pass.resize(&device, width, height);
+                rook_renderer.size_targets(width, height);
             }
-            Err(wgpu::SurfaceError::Timeout) => {}
-            Err(wgpu::SurfaceError::OutOfMemory) => return Err(anyhow!("out of GPU memory")),
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {}
         }
 
         let dt = last_tick.elapsed().as_secs_f32().min(0.1);
@@ -628,6 +673,9 @@ fn render_loop(shared: Arc<Shared>, hwnd: isize) -> Result<()> {
                 st.camera.fly_input(forward, strafe, rise, speed_mult, dt);
                 if forward != 0.0 || strafe != 0.0 || rise != 0.0 || st.buttons & win::BTN_RMB != 0 {
                     st.repaint = true;
+                    if st.tool != ToolMode::Select {
+                        st.scene_dirty = true;
+                    }
                 }
             } else {
                 st.camera.reset_fly();
@@ -678,7 +726,9 @@ mod win {
     impl HasWindowHandle for HwndTarget {
         fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
             let hwnd = NonZeroIsize::new(self.hwnd).ok_or(HandleError::Unavailable)?;
-            let handle = Win32WindowHandle::new(hwnd);
+            let mut handle = Win32WindowHandle::new(hwnd);
+            // Vulkan's surface path requires the module instance as well.
+            handle.hinstance = NonZeroIsize::new(unsafe { GetModuleHandleW(std::ptr::null()) } as isize);
             Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
         }
     }
@@ -833,10 +883,12 @@ mod win {
                                     st.selected = Some(idx);
                                     st.selected_name = st.scene.parts.get(idx).map(|p| p.name.clone()).unwrap_or_default();
                                     st.selection_rev = st.selection_rev.wrapping_add(1);
+                                    st.scene_dirty = true;
                                 } else if st.tool == ToolMode::Select {
                                     st.selected = None;
                                     st.selected_name.clear();
                                     st.selection_rev = st.selection_rev.wrapping_add(1);
+                                    st.scene_dirty = true;
                                 }
                             }
                         }
@@ -869,6 +921,9 @@ mod win {
                         } else if rmb || (lmb && st.tool == ToolMode::Select) {
                             st.camera.orbit(dx, dy);
                         }
+                        if st.tool != ToolMode::Select {
+                            st.scene_dirty = true;
+                        }
                     });
                 }
                 0
@@ -876,7 +931,12 @@ mod win {
             WM_MOUSEWHEEL => {
                 let delta = (((wparam >> 16) & 0xFFFF) as i16) as f32;
                 if let Some(shared) = active() {
-                    shared.update(|st| st.camera.zoom(delta));
+                    shared.update(|st| {
+                        st.camera.zoom(delta);
+                        if st.tool != ToolMode::Select {
+                            st.scene_dirty = true;
+                        }
+                    });
                 }
                 0
             }

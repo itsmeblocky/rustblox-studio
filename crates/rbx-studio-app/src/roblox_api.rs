@@ -5,12 +5,11 @@
 //! 1. **Public Toolbox metadata** (search → item details → thumbnails). These
 //!    endpoints need no authentication and are called anonymously with an
 //!    honest `RustbloxStudio` User-Agent.
-//! 2. **Official OAuth 2.0 login** (Authorization Code + PKCE, confidential
-//!    client). The system browser handles the credentials; we only receive a
-//!    loopback callback and exchange the code at `apis.roblox.com/oauth/v1`.
-//!
-//! No client impersonation: we never pretend to be the Roblox Studio client,
-//! and no `.ROBLOSECURITY` cookie is read or written.
+//! 2. **Account sign-in**: official OAuth 2.0 Authorization Code + PKCE, plus
+//!    Roblox Quick Login for the code-entry flow. Quick Login currently relies
+//!    on undocumented Roblox endpoints and returns a session cookie; that cookie
+//!    is kept separate from OAuth tokens and stored only in the OS credential
+//!    store. No Roblox client impersonation is used.
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -22,10 +21,12 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Sent with every request so Roblox traffic is attributable.
-pub const USER_AGENT: &str = "RustbloxStudio/0.1 (desktop studio; anonymous metadata)";
+pub const USER_AGENT: &str = "RustbloxStudio/0.1 (desktop studio)";
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -334,6 +335,17 @@ pub struct Session {
     pub refresh_token: String,
 }
 
+/// Quick Login identity plus its session cookie. The cookie is deliberately
+/// private, is never formatted for display, and is stored only in the OS
+/// credential store.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QuickLoginSession {
+    pub user_id: u64,
+    pub name: String,
+    pub display_name: String,
+    cookie: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -467,6 +479,197 @@ pub fn login(cfg: &OAuthConfig, status: &mut dyn FnMut(&str)) -> Result<Session>
     let session = fetch_identity(cfg, &token.access_token, &token.refresh_token)?;
     status("Signed in.");
     Ok(session)
+}
+
+/// Starts Roblox's Quick Login flow, reports the short-lived code/status to the
+/// UI, and polls until approval, cancellation, or the five-minute expiry.
+///
+/// Roblox does not document these auth-token-service endpoints as an OAuth
+/// device-code grant. A successful approval yields a Roblox session cookie,
+/// which is kept out of UI state and logs.
+pub fn quick_login(
+    cancel: &AtomicBool,
+    on_code: &mut dyn FnMut(&str),
+    on_status: &mut dyn FnMut(&str),
+) -> Result<QuickLoginSession> {
+    const CREATE_URL: &str = "https://apis.roblox.com/auth-token-service/v1/login/create";
+    const STATUS_URL: &str = "https://apis.roblox.com/auth-token-service/v1/login/status";
+    const EXCHANGE_URL: &str = "https://auth.roblox.com/v2/login";
+    const EXPIRY: Duration = Duration::from_secs(5 * 60);
+
+    let created = post_json_with_csrf(CREATE_URL, &serde_json::json!({}))?
+        .into_json::<Value>()
+        .context("parsing the Quick Login response")?;
+    let code = created
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.trim().is_empty())
+        .ok_or_else(|| anyhow!("Roblox did not return a Quick Login code"))?
+        .to_string();
+    let private_key = created
+        .get("privateKey")
+        .and_then(Value::as_str)
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| anyhow!("Roblox did not return the Quick Login verifier"))?
+        .to_string();
+
+    on_code(&code);
+    on_status("Enter this one-time code in Roblox to approve sign-in.");
+    let deadline = Instant::now() + EXPIRY;
+
+    while Instant::now() < deadline {
+        for _ in 0..15 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("Quick Login cancelled"));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Quick Login cancelled"));
+        }
+
+        let status_response = match post_json_with_csrf(
+            STATUS_URL,
+            &serde_json::json!({ "code": code, "privateKey": private_key }),
+        ) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, _)) if code == 400 || code == 404 => {
+                return Err(anyhow!("Quick Login code expired. Start again for a new code."));
+            }
+            Err(_) => continue,
+        };
+        let value = match status_response.into_json::<Value>() {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        match value.get("status").and_then(Value::as_str).unwrap_or("") {
+            "UserLinked" => {
+                let account = value.get("accountName").and_then(Value::as_str);
+                on_status(&match account {
+                    Some(account) if !account.is_empty() => {
+                        format!("Code linked to {account}. Confirm the sign-in in Roblox…")
+                    }
+                    _ => "Code linked. Confirm the sign-in in Roblox…".to_string(),
+                });
+            }
+            "Validated" => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("Quick Login cancelled"));
+                }
+                on_status("Roblox approved the code. Finishing sign-in…");
+                let response = post_json_with_csrf(
+                    EXCHANGE_URL,
+                    &serde_json::json!({
+                        "ctype": "AuthToken",
+                        "cvalue": code,
+                        "password": private_key
+                    }),
+                )?;
+                let cookie = extract_roblosecurity_cookie(&response)
+                    .ok_or_else(|| anyhow!("Roblox approved the code but returned no session cookie"))?;
+                let mut session = fetch_quick_login_identity(&cookie)?;
+                session.cookie = cookie;
+                return Ok(session);
+            }
+            "Expired" | "Rejected" => {
+                return Err(anyhow!("Roblox rejected or expired the Quick Login code"));
+            }
+            _ => on_status("Waiting for you to enter this code in Roblox…"),
+        }
+    }
+
+    Err(anyhow!("Quick Login code expired after five minutes. Start again for a new code."))
+}
+
+fn post_json_with_csrf(url: &str, body: &Value) -> std::result::Result<ureq::Response, ureq::Error> {
+    let send = |csrf: Option<&str>| {
+        let mut request = ureq::post(url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .timeout(TIMEOUT);
+        if let Some(token) = csrf {
+            request = request.set("x-csrf-token", token);
+        }
+        request.send_json(body.clone())
+    };
+
+    match send(None) {
+        Err(ureq::Error::Status(403, response)) => {
+            let csrf = response.header("x-csrf-token").map(str::to_string);
+            match csrf {
+                Some(token) => send(Some(&token)),
+                None => Err(ureq::Error::Status(403, response)),
+            }
+        }
+        result => result,
+    }
+}
+
+fn roblosecurity_cookie_from_header(header: &str) -> Option<String> {
+    let value = header.trim_start().strip_prefix(".ROBLOSECURITY=")?;
+    let cookie = value.split(';').next()?.trim();
+    (!cookie.is_empty()).then(|| cookie.to_string())
+}
+
+fn extract_roblosecurity_cookie(response: &ureq::Response) -> Option<String> {
+    response
+        .all("set-cookie")
+        .into_iter()
+        .find_map(roblosecurity_cookie_from_header)
+}
+
+fn fetch_quick_login_identity(cookie: &str) -> Result<QuickLoginSession> {
+    let response = ureq::get("https://users.roblox.com/v1/users/authenticated")
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/json")
+        .set("Cookie", &format!(".ROBLOSECURITY={cookie}"))
+        .timeout(TIMEOUT)
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::Status(code, _) => {
+                anyhow!("Roblox could not validate the Quick Login session (HTTP {code})")
+            }
+            other => anyhow!("could not validate the Quick Login session: {other}"),
+        })?;
+    let value = response
+        .into_json::<Value>()
+        .context("parsing the signed-in Roblox identity")?;
+    let user_id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("id").and_then(Value::as_str).and_then(|id| id.parse().ok()))
+        .ok_or_else(|| anyhow!("Roblox returned no user id for the Quick Login session"))?;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return Err(anyhow!("Roblox returned no username for the Quick Login session"));
+    }
+    let display_name = value
+        .get("displayName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&name)
+        .to_string();
+
+    Ok(QuickLoginSession {
+        user_id,
+        name,
+        display_name,
+        cookie: String::new(),
+    })
+}
+
+/// Revalidates a saved Quick Login cookie and refreshes its public identity.
+pub fn validate_quick_login_session(session: &mut QuickLoginSession) -> Result<()> {
+    let identity = fetch_quick_login_identity(&session.cookie)?;
+    session.user_id = identity.user_id;
+    session.name = identity.name;
+    session.display_name = identity.display_name;
+    Ok(())
 }
 
 /// Uses a stored refresh token to obtain a fresh access token.
@@ -866,6 +1069,7 @@ pub fn download_place(place_id: u64) -> Result<AssetDownload> {
 // ---------------------------------------------------------------------------
 
 const CRED_TARGET: &str = "RustbloxStudio/RobloxOAuth";
+const QUICK_LOGIN_CRED_TARGET: &str = "RustbloxStudio/RobloxQuickLogin";
 const OPENCLOUD_CRED_TARGET: &str = "RustbloxStudio/OpenCloud";
 
 /// Persists the refresh token + identity in the OS credential store.
@@ -883,6 +1087,23 @@ pub fn load_session() -> Result<Option<Session>> {
 
 pub fn clear_session() -> Result<()> {
     creds::clear(CRED_TARGET)
+}
+
+/// Persists Quick Login identity and cookie in the OS credential store.
+pub fn save_quick_login_session(session: &QuickLoginSession) -> Result<()> {
+    let blob = serde_json::to_vec(session).context("serializing Quick Login session")?;
+    creds::save(QUICK_LOGIN_CRED_TARGET, &blob)
+}
+
+pub fn load_quick_login_session() -> Result<Option<QuickLoginSession>> {
+    let Some(blob) = creds::load(QUICK_LOGIN_CRED_TARGET)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice(&blob).ok())
+}
+
+pub fn clear_quick_login_session() -> Result<()> {
+    creds::clear(QUICK_LOGIN_CRED_TARGET)
 }
 
 // ---------------------------------------------------------------------------
@@ -916,6 +1137,32 @@ pub fn load_api_key() -> Result<Option<String>> {
 
 pub fn clear_api_key() -> Result<()> {
     creds::clear(OPENCLOUD_CRED_TARGET)
+}
+
+#[cfg(test)]
+mod quick_login_tests {
+    use super::roblosecurity_cookie_from_header;
+
+    #[test]
+    fn extracts_only_the_roblox_session_cookie() {
+        assert_eq!(
+            roblosecurity_cookie_from_header(".ROBLOSECURITY=session-secret; Path=/; Secure")
+                .as_deref(),
+            Some("session-secret")
+        );
+        assert_eq!(
+            roblosecurity_cookie_from_header("Other=value; Path=/"),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_empty_session_cookie() {
+        assert_eq!(
+            roblosecurity_cookie_from_header(".ROBLOSECURITY=; Path=/"),
+            None
+        );
+    }
 }
 
 /// Display form of a key for the UI/logs: never the whole secret.

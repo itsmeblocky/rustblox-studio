@@ -167,6 +167,7 @@ impl App {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                ..Default::default()
             }))
             .expect("adapter");
         let (device, queue) = pollster::block_on(adapter.request_device(
@@ -176,8 +177,8 @@ impl App {
                 required_limits: wgpu::Limits::downlevel_webgl2_defaults()
                     .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
+                ..Default::default()
             },
-            None,
         ))
         .expect("device");
 
@@ -199,6 +200,7 @@ impl App {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width,
             height: size.height,
             present_mode,
@@ -255,8 +257,9 @@ impl App {
             return;
         }
         let output = match gpu.surface.get_current_texture() {
-            Ok(t) => t,
-            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 let size = gpu.window.inner_size();
                 gpu.config.width = size.width.max(1);
                 gpu.config.height = size.height.max(1);
@@ -265,8 +268,9 @@ impl App {
                     .resize(&gpu.device, gpu.config.width, gpu.config.height);
                 return;
             }
-            Err(wgpu::SurfaceError::OutOfMemory) => return,
-            Err(wgpu::SurfaceError::Timeout) => return,
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return,
         };
         let view = output
             .texture
@@ -275,7 +279,7 @@ impl App {
             .resize(&gpu.device, gpu.config.width, gpu.config.height);
         gpu.pass
             .draw(&gpu.device, &gpu.queue, &view, &camera, &lighting);
-        output.present();
+        gpu.queue.present(output);
     }
 }
 

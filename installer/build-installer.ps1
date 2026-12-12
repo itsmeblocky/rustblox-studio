@@ -2,7 +2,7 @@ param(
     [string]$Configuration = "release",
     [string]$QtDir = "",
     [string]$WixBin = "",
-    [string]$Version = "0.1.3"
+    [string]$Version = "0.1.4"
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +14,12 @@ if ([string]::IsNullOrWhiteSpace($QtDir)) {
 }
 $windeploy = Join-Path $QtDir "bin\windeployqt.exe"
 if (!(Test-Path $windeploy)) { throw "windeployqt not found at $windeploy. Set -QtDir or install Qt." }
+
+Write-Host "==> Fetching Roblox API dump for the Properties panel"
+$fetchToolchain = Get-Command cargo.exe -ErrorAction SilentlyContinue
+if (!$fetchToolchain) { throw "cargo.exe is required to fetch the Roblox API dump." }
+cargo run -p rbx-studio --bin fetch-api-dump
+if ($LASTEXITCODE -ne 0) { throw "Fetching the Roblox API dump failed ($LASTEXITCODE)." }
 
 Write-Host "==> Building Studio and standalone Player ($Configuration)"
 $env:QTDIR = $QtDir
@@ -71,6 +77,7 @@ New-Item -ItemType Directory -Force -Path $qmlHintDir | Out-Null
 import QtQuick 2.15
 import QtQuick.Window 2.15
 import QtQuick.Controls 2.15
+import QtQuick.Dialogs 6.8
 import QtQuick.Layouts 1.15
 "@ | Set-Content -Encoding ASCII (Join-Path $qmlHintDir "Imports.qml")
 
@@ -82,7 +89,7 @@ $qmlSrc = Join-Path $QtDir "qml"
 if (Test-Path $qmlSrc) {
     Write-Host "==> Copying QML modules"
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "qml") | Out-Null
-    foreach ($mod in @("QtQuick","QtQuick.2","QtQml","QtGraphicalEffects","QtQml.Models","QtQml.WorkerScript")) {
+    foreach ($mod in @("QtQuick","QtQuick.2","QtQuick.Dialogs","QtQuick.Dialogs.quickimpl","QtQml","QtGraphicalEffects","QtQml.Models","QtQml.WorkerScript")) {
         $m = Join-Path $qmlSrc $mod
         if (Test-Path $m) { Copy-Item $m (Join-Path $stage "qml") -Recurse -Force }
     }

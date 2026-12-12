@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like `v0.2.0` to publish a GitHub Release. The app's updater polls
-# `releases/latest` and compares the tag against the version in Cargo.toml.
+# Push a tag like `v0.2.0` (or a four-part tag such as `v0.1.4.5`) to publish
+# a GitHub Release. Four-part tags keep their full version in the app and asset
+# names; Cargo and MSI use the first three numeric components.
 on:
   push:
     tags:
@@ -47,18 +48,26 @@ jobs:
             $version = $tag.TrimStart("v")
           }
           if ([string]::IsNullOrWhiteSpace($version)) { throw "Could not resolve a version number." }
+          if ($version -match '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$') {
+            $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          } else {
+            throw "Version must have three or four numeric components: $version"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVersion" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
 
       - name: Build app and MSI
         shell: pwsh
         env:
           QTDIR: ${{ env.QT_ROOT_DIR }}
+          RUSTBLOX_RELEASE_VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          ./installer/build-installer.ps1 -Configuration release -Version "${{ steps.vars.outputs.version }}" -QtDir "$env:QT_ROOT_DIR"
-          if (!(Test-Path "installer\out\RustbloxStudio-${{ steps.vars.outputs.version }}.msi")) {
-            throw "MSI was not produced."
-          }
+          ./installer/build-installer.ps1 -Configuration release -Version "${{ steps.vars.outputs.msi_version }}" -QtDir "$env:QT_ROOT_DIR"
+          $builtMsi = "installer\out\RustbloxStudio-${{ steps.vars.outputs.msi_version }}.msi"
+          $releaseMsi = "installer\out\RustbloxStudio-${{ steps.vars.outputs.version }}.msi"
+          if (!(Test-Path $builtMsi)) { throw "MSI was not produced." }
+          if ($builtMsi -ne $releaseMsi) { Move-Item -Force $builtMsi $releaseMsi }
 
       - name: Package portable build
         shell: pwsh

@@ -15,23 +15,22 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
+    let instance = wgpu::Instance::new(rbx_render::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
-    }))?;
+        ..Default::default()
+    }))
+    .ok()?;
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("scene-pass-test"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
             memory_hints: wgpu::MemoryHints::default(),
+            ..Default::default()
         },
-        None,
     ))
     .ok()?;
     Some(Gpu { device, queue })
@@ -70,15 +69,15 @@ fn render(pass: &mut ScenePass, gpu: &Gpu, camera: &Camera) -> Vec<u8> {
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(H),
@@ -94,8 +93,10 @@ fn render(pass: &mut ScenePass, gpu: &Gpu, camera: &Camera) -> Vec<u8> {
 
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::Maintain::Wait);
-    let data = slice.get_mapped_range().to_vec();
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll GPU");
+    let data = slice.get_mapped_range().expect("mapped readback").to_vec();
     readback.unmap();
     data
 }

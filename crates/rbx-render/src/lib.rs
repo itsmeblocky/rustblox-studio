@@ -6,6 +6,7 @@ pub mod materials;
 pub mod mesh;
 pub mod native_viewport;
 pub mod renderer;
+mod rook_bridge;
 pub mod scene_pass;
 pub mod textures;
 pub mod tools;
@@ -22,23 +23,21 @@ pub use renderer::{AaMode, ViewportRenderer};
 pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
     #[cfg(windows)]
     {
-        let compiler_dir = dxc_directory();
-        let (dxc_path, dxil_path) = match compiler_dir {
-            Some(dir) => (Some(dir.join("dxcompiler.dll")), Some(dir.join("dxil.dll"))),
-            None => (None, None),
-        };
-        return wgpu::InstanceDescriptor {
-            dx12_shader_compiler: wgpu::Dx12Compiler::Dxc {
-                dxil_path,
-                dxc_path,
-            },
-            ..Default::default()
-        };
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // Rook's light-volume compute pipeline fails to build on DX12 here (E_INVALIDARG),
+        // so Windows defaults to Vulkan. `WGPU_BACKEND` still overrides this.
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN);
+        if let Some(dir) = dxc_directory() {
+            descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                dxc_path: dir.join("dxcompiler.dll").to_string_lossy().into_owned(),
+            };
+        }
+        return descriptor;
     }
 
     #[cfg(not(windows))]
     {
-        wgpu::InstanceDescriptor::default()
+        wgpu::InstanceDescriptor::new_without_display_handle()
     }
 }
 

@@ -12,6 +12,7 @@ rbx-studio = { path = "../rbx-studio" }
 rbx-core = { path = "../rbx-core" }
 rbx-render = { path = "../rbx-render" }
 rbx-script = { path = "../rbx-script" }
+rook-platform.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

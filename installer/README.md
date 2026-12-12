@@ -25,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File installer/build-installer.ps1
 Options:
 ```powershell
 # debug build, custom Qt/WiX locations, version
-powershell -ExecutionPolicy Bypass -File installer/build-installer.ps1 -Configuration debug -QtDir "C:\path\to\Qt\6.8.3\msvc2022_64" -WixBin "C:\Program Files (x86)\WiX Toolset v3.14\bin" -Version 0.1.3
+powershell -ExecutionPolicy Bypass -File installer/build-installer.ps1 -Configuration debug -QtDir "C:\path\to\Qt\6.8.3\msvc2022_64" -WixBin "C:\Program Files (x86)\WiX Toolset v3.14\bin" -Version 0.1.4
 ```
 
 Outputs:

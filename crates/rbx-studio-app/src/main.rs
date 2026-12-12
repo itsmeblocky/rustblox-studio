@@ -33,6 +33,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -64,6 +65,12 @@ fn export_scene_rbxlx(scene: &rbx_core::Scene, path: &Path) -> Result<()> {
     for s in services {
         let r = dom.insert(dom.root_ref(), InstanceBuilder::new(s).with_name(s));
         service_refs.insert(s.to_string(), r);
+    }
+    if let Some(starter_player) = service_refs.get("StarterPlayer").copied() {
+        for class in ["StarterPlayerScripts", "StarterCharacterScripts"] {
+            let r = dom.insert(starter_player, InstanceBuilder::new(class).with_name(class));
+            service_refs.insert(class.to_string(), r);
+        }
     }
 
     let workspace_ref = *service_refs.get("Workspace").ok_or_else(|| anyhow!("Workspace service missing"))?;
@@ -147,6 +154,34 @@ fn export_scene_rbxlx(scene: &rbx_core::Scene, path: &Path) -> Result<()> {
         dom.insert(workspace_ref, builder);
     }
 
+    // Preserve place scripts in playtest exports and normal place saves.
+    fn ensure_folder(dom: &mut WeakDom, parent: rbx_dom_weak::types::Ref, name: &str) -> rbx_dom_weak::types::Ref {
+        let existing = dom.get_by_ref(parent).and_then(|instance| {
+            instance.children().iter().copied().find(|child| {
+                dom.get_by_ref(*child).is_some_and(|candidate| candidate.name == name)
+            })
+        });
+        existing.unwrap_or_else(|| dom.insert(parent, InstanceBuilder::new("Folder").with_name(name)))
+    }
+    for script in &scene.scripts {
+        let mut ancestors = script.path.iter();
+        let mut parent = if let Some(service) = ancestors.next() {
+            service_refs.get(service).copied().unwrap_or_else(|| {
+                dom.insert(dom.root_ref(), InstanceBuilder::new("Folder").with_name(service))
+            })
+        } else {
+            dom.root_ref()
+        };
+        for ancestor in ancestors {
+            parent = ensure_folder(&mut dom, parent, ancestor);
+        }
+        let builder = InstanceBuilder::new(script.kind.class_name())
+            .with_name(script.name.clone())
+            .with_property("Source", RbxVariant::String(script.source.clone()))
+            .with_property("Disabled", RbxVariant::Bool(!script.enabled));
+        dom.insert(parent, builder);
+    }
+
     // Apply basic Lighting settings if present.
     if let Some(lighting_ref) = service_refs.get("Lighting").copied() {
         let lighting = &scene.lighting;
@@ -222,7 +257,7 @@ fn write_bmp_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// State shared with background workers (toolbox search, OAuth login, experiences).
+/// State shared with background workers (toolbox search, sign-in, experiences).
 ///
 /// The GUI thread polls `StudioApp::poll_async`; workers only ever touch this
 /// struct, never Qt objects.
@@ -236,6 +271,11 @@ struct AsyncState {
     login_status: String,
     login_user: String,
     login_busy: bool,
+    login_via_quick: bool,
+    quick_login_gen: u64,
+    quick_login_code: String,
+    quick_login_status: String,
+    quick_login_busy: bool,
     insert_gen: u64,
     insert_status: String,
     insert_busy: bool,
@@ -450,6 +490,38 @@ struct PendingPlace {
     imported: rbx_core::ImportedPlace,
     bytes: usize,
     note: String,
+    /// Local file the place came from (`None` for experiences).
+    path: Option<String>,
+}
+
+/// Resolves the meshes, `Decal`/`Texture` images and sky faces a freshly
+/// imported place references (cache first, then download) and returns a short
+/// ` (3 meshes resolved, 1 texture unavailable)` suffix for the Output console.
+fn resolve_imported_assets(imported: &mut rbx_core::ImportedPlace) -> String {
+    let (m_resolved, m_failed) = insert::resolve_meshes(&mut imported.scene.parts);
+    let (t_resolved, t_failed) = insert::resolve_decals(&mut imported.scene.parts);
+    let (s_resolved, s_failed) = if let Some(sky) = imported.scene.sky.as_mut() {
+        insert::resolve_sky_textures(sky)
+    } else {
+        (0, 0)
+    };
+    let mut extra = Vec::new();
+    let mut push = |count: usize, what: &str| {
+        if count > 0 {
+            extra.push(format!("{count} {what}"));
+        }
+    };
+    push(m_resolved, "mesh resolved");
+    push(m_failed, "mesh unavailable");
+    push(t_resolved, "texture resolved");
+    push(t_failed, "texture unavailable");
+    push(s_resolved, "sky face");
+    push(s_failed, "sky face unavailable");
+    if extra.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extra.join(", "))
+    }
 }
 
 #[derive(QObject, Default)]
@@ -487,7 +559,11 @@ struct StudioApp {
     last_render: RefCell<Option<Instant>>,
     native_viewport: RefCell<Option<NativeViewportHandle>>,
     embedded_viewport: RefCell<Option<EmbeddedViewport>>,
+    /// Set after the render thread fails so the QML retry timer stops re-attaching.
+    embedded_viewport_disabled: RefCell<bool>,
     script_host: RefCell<Option<ScriptHost>>,
+    playtest_running: qt_property!(bool; NOTIFY playtest_changed),
+    playtest_changed: qt_signal!(),
     playing: qt_property!(bool; NOTIFY playing_changed WRITE set_playing),
     playing_changed: qt_signal!(),
     console_output: qt_signal!(level: QString, text: QString),
@@ -500,6 +576,10 @@ struct StudioApp {
     login_user: qt_property!(QString; NOTIFY login_changed),
     login_status: qt_property!(QString; NOTIFY login_changed),
     login_busy: qt_property!(bool; NOTIFY login_changed),
+    login_via_quick: qt_property!(bool; NOTIFY login_changed),
+    quick_login_code: qt_property!(QString; NOTIFY login_changed),
+    quick_login_status: qt_property!(QString; NOTIFY login_changed),
+    quick_login_busy: qt_property!(bool; NOTIFY login_changed),
     login_changed: qt_signal!(),
     // Open Cloud API key (stored in the OS credential store, never in the place)
     opencloud_linked: qt_property!(bool; NOTIFY opencloud_changed),
@@ -534,6 +614,7 @@ struct StudioApp {
     update_busy: qt_property!(bool; NOTIFY update_changed),
     update_changed: qt_signal!(),
     async_state: Arc<Mutex<AsyncState>>,
+    quick_login_cancel: RefCell<Option<Arc<AtomicBool>>>,
     seen_toolbox: RefCell<u64>,
     seen_login: RefCell<u64>,
     seen_insert: RefCell<u64>,
@@ -556,17 +637,8 @@ struct StudioApp {
         let t = tech.to_string();
         if self.lighting_technology.to_string() != t {
             self.lighting_technology = QString::from(t.clone());
-            let mut l = self.lighting.borrow_mut();
-            l.technology = rbx_render::LightingTechnology::from_str(&t);
-            let l_clone = l.clone();
-            drop(l);
-            if let Some(nv) = self.native_viewport.borrow().as_ref() {
-                nv.set_lighting(l_clone.clone());
-            }
-            if let Some(ev) = self.embedded_viewport.borrow().as_ref() {
-                ev.set_lighting(l_clone);
-            }
-            *self.dirty.borrow_mut() = true;
+            self.scene.borrow_mut().lighting.technology = t;
+            self.refresh_lighting_renderer();
             self.lighting_changed();
         }
     }),
@@ -747,7 +819,7 @@ struct StudioApp {
     /// Attaches the docked viewport as a native child window of the Qt shell.
     /// Safe to call repeatedly: the QML side retries until the Qt window exists.
     viewport_attach: qt_method!(fn viewport_attach(&mut self) {
-        if self.embedded_viewport.borrow().is_some() {
+        if self.embedded_viewport.borrow().is_some() || *self.embedded_viewport_disabled.borrow() {
             return;
         }
         match EmbeddedViewport::attach() {
@@ -764,7 +836,7 @@ struct StudioApp {
                 eprintln!("[embedded viewport] attached native child window");
                 let tech = self.lighting_technology.to_string();
                 self.viewport_status = QString::from(format!(
-                    "wgpu | {} | direct swapchain (embedded, no readback) | Parts:{}",
+                    "Rook/wgpu | {} | direct embedded swapchain (no readback) | Parts:{}",
                     if tech.is_empty() { "Future" } else { &tech },
                     self.scene.borrow().parts.len(),
                 ));
@@ -895,44 +967,92 @@ struct StudioApp {
             return;
         }
         let p = PathBuf::from(&path_trim);
-        let bytes = match std::fs::read(&p) {
-            Ok(b) => b,
-            Err(e) => {
-                self.console_output(QString::from("error"), QString::from(format!("Could not read {}: {e}", p.display())));
-                return;
-            }
-        };
         let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Place").to_string();
         let lower = path_trim.to_ascii_lowercase();
         if lower.ends_with(".rustblox.json") || lower.ends_with(".json") {
-            // Try Rustblox place JSON first.
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(scene_v) = v.get("scene") {
-                    if let Ok(scene) = serde_json::from_value::<rbx_core::Scene>(scene_v.clone()) {
-                        let place_name = v.get("name").and_then(|n| n.as_str()).unwrap_or(&name).to_string();
-                        self.apply_scene_as_place(scene, place_name, Some(path_trim.clone()));
-                        self.console_output(QString::from("info"), QString::from(format!("Opened local place: {}", p.display())));
-                        return;
+            // Rustblox JSON places are self-contained (no referenced assets to
+            // fetch), so they open directly on the GUI thread.
+            match std::fs::read(&p) {
+                Ok(bytes) => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(scene_v) = v.get("scene") {
+                            if let Ok(scene) = serde_json::from_value::<rbx_core::Scene>(scene_v.clone()) {
+                                let place_name = v.get("name").and_then(|n| n.as_str()).unwrap_or(&name).to_string();
+                                self.apply_scene_as_place(scene, place_name, Some(path_trim.clone()));
+                                self.console_output(QString::from("info"), QString::from(format!("Opened local place: {}", p.display())));
+                                return;
+                            }
+                        }
+                        // Maybe the file is a raw Scene.
+                        if let Ok(scene) = serde_json::from_value::<rbx_core::Scene>(v) {
+                            self.apply_scene_as_place(scene, name.clone(), Some(path_trim.clone()));
+                            self.console_output(QString::from("info"), QString::from(format!("Opened local scene: {}", p.display())));
+                            return;
+                        }
                     }
                 }
-                // Maybe the file is a raw Scene.
-                if let Ok(scene) = serde_json::from_value::<rbx_core::Scene>(v) {
-                    self.apply_scene_as_place(scene, name.clone(), Some(path_trim.clone()));
-                    self.console_output(QString::from("info"), QString::from(format!("Opened local scene: {}", p.display())));
+                Err(e) => {
+                    self.console_output(QString::from("error"), QString::from(format!("Could not read {}: {e}", p.display())));
                     return;
                 }
             }
         }
-        // Fall back to Roblox place formats.
-        match rbx_core::import_place(&bytes, &name) {
-            Ok(imported) => {
-                self.apply_imported_place(imported, name, Some(path_trim));
-                self.console_output(QString::from("info"), QString::from(format!("Opened place file: {}", p.display())));
-            }
-            Err(e) => {
-                self.console_output(QString::from("error"), QString::from(format!("Open failed ({}): {e}", p.display())));
-            }
+        // Roblox place files: read, parse and resolve referenced meshes,
+        // decals and sky faces on a worker thread so the UI stays responsive.
+        if self
+            .async_state
+            .lock()
+            .map(|s| s.place_busy)
+            .unwrap_or(false)
+        {
+            self.console_output(
+                QString::from("warn"),
+                QString::from("A place is already opening; wait for it to finish."),
+            );
+            return;
         }
+        let shared = self.async_state.clone();
+        {
+            let Ok(mut state) = shared.lock() else { return };
+            state.place_busy = true;
+            state.place_status = format!("Opening \"{name}\"…");
+            state.place_gen += 1;
+        }
+        self.sync_async();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<PendingPlace> {
+                let bytes = std::fs::read(&p)?;
+                let len = bytes.len();
+                let mut imported = rbx_core::import_place(&bytes, &name)?;
+                let note = resolve_imported_assets(&mut imported);
+                Ok(PendingPlace {
+                    name,
+                    imported,
+                    bytes: len,
+                    note,
+                    path: Some(path_trim),
+                })
+            })();
+            let Ok(mut state) = shared.lock() else { return };
+            match outcome {
+                Ok(pending) => {
+                    let kb = (pending.bytes / 1024).max(1);
+                    state.place_status = format!(
+                        "Opening {} ({kb} KB, {} parts{})…",
+                        pending.name,
+                        pending.imported.scene.parts.len(),
+                        pending.note
+                    );
+                    state.place_result = Some(pending);
+                }
+                Err(e) => {
+                    state.place_status = format!("Could not open place: {e}");
+                    state.place_result = None;
+                }
+            }
+            state.place_busy = false;
+            state.place_gen += 1;
+        });
     }),
     set_playing: qt_method!(fn set_playing(&mut self, playing: bool) {
         if playing == self.playing {
@@ -957,6 +1077,10 @@ struct StudioApp {
             *self.script_host.borrow_mut() = None;
             self.playing = false;
             self.playing_changed();
+            if self.playtest_running {
+                self.playtest_running = false;
+                self.playtest_changed();
+            }
             self.console_output(QString::from("info"), QString::from("Play stopped."));
         }
     }),
@@ -1000,6 +1124,26 @@ struct StudioApp {
             state.toolbox_busy = false;
             state.toolbox_gen += 1;
         });
+    }),
+    playtest: qt_method!(fn playtest(&mut self) {
+        if self.playtest_running {
+            self.playtest_running = false;
+            self.playtest_changed();
+            if self.playing {
+                self.set_playing(false);
+            }
+            self.console_output(QString::from("info"), QString::from("In-place Rook playtest stopped."));
+            return;
+        }
+        if !self.playing {
+            self.set_playing(true);
+        }
+        self.playtest_running = true;
+        self.playtest_changed();
+        self.console_output(
+            QString::from("info"),
+            QString::from("In-place playtest started in the embedded Rook viewport; editor scene and property changes sync live."),
+        );
     }),
     poll_async: qt_method!(fn poll_async(&mut self) {
         self.sync_async();
@@ -1166,7 +1310,7 @@ struct StudioApp {
         {
             let Ok(mut state) = shared.lock() else { return };
             state.login_busy = true;
-            state.login_status = "Starting Roblox sign-inâ€¦".to_string();
+            state.login_status = "Starting Roblox OAuth sign-inâ€¦".to_string();
             state.login_gen += 1;
         }
         self.sync_async();
@@ -1181,9 +1325,10 @@ struct StudioApp {
             let Ok(mut state) = shared.lock() else { return };
             match outcome {
                 Ok(session) => {
+                    let _ = roblox_api::clear_quick_login_session();
                     if let Err(e) = roblox_api::save_session(&session) {
                         state.login_status =
-                            format!("Signed in, but the session could not be saved: {e}");
+                            format!("Signed in, but the OAuth session could not be saved: {e}");
                     } else {
                         state.login_status = format!("Signed in as @{}", session.name);
                     }
@@ -1192,6 +1337,10 @@ struct StudioApp {
                     } else {
                         session.display_name
                     };
+                    state.login_via_quick = false;
+                    state.quick_login_code.clear();
+                    state.quick_login_status.clear();
+                    state.quick_login_busy = false;
                 }
                 Err(e) => {
                     state.login_status = format!("Sign-in failed: {e}");
@@ -1200,6 +1349,117 @@ struct StudioApp {
             state.login_busy = false;
             state.login_gen += 1;
         });
+    }),
+    quick_login_roblox: qt_method!(fn quick_login_roblox(&mut self) {
+        if self
+            .async_state
+            .lock()
+            .map(|state| state.login_busy)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.quick_login_cancel.borrow_mut() = Some(cancel.clone());
+        let shared = self.async_state.clone();
+        let generation = {
+            let Ok(mut state) = shared.lock() else { return };
+            state.login_busy = true;
+            state.login_status = "Waiting for Roblox Quick Login approval…".to_string();
+            state.quick_login_code.clear();
+            state.quick_login_status = "Requesting a one-time code…".to_string();
+            state.quick_login_busy = true;
+            state.quick_login_gen = state.quick_login_gen.wrapping_add(1);
+            state.login_gen = state.login_gen.wrapping_add(1);
+            state.quick_login_gen
+        };
+        self.sync_async();
+        std::thread::spawn(move || {
+            let mut on_code = |code: &str| {
+                if let Ok(mut state) = shared.lock() {
+                    if state.quick_login_gen == generation && !cancel.load(Ordering::Relaxed) {
+                        state.quick_login_code = code.to_string();
+                        state.quick_login_status =
+                            "Enter this one-time code in Roblox to approve sign-in.".to_string();
+                        state.login_gen = state.login_gen.wrapping_add(1);
+                    }
+                }
+            };
+            let mut on_status = |status: &str| {
+                if let Ok(mut state) = shared.lock() {
+                    if state.quick_login_gen == generation && !cancel.load(Ordering::Relaxed) {
+                        state.quick_login_status = status.to_string();
+                        state.login_gen = state.login_gen.wrapping_add(1);
+                    }
+                }
+            };
+            let outcome = roblox_api::quick_login(&cancel, &mut on_code, &mut on_status);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(mut state) = shared.lock() else { return };
+            if state.quick_login_gen != generation {
+                return;
+            }
+            match outcome {
+                Ok(session) => match roblox_api::save_quick_login_session(&session) {
+                    Ok(()) => {
+                        let _ = roblox_api::clear_session();
+                        state.quick_login_code.clear();
+                        state.login_user = if session.display_name.is_empty() {
+                            session.name.clone()
+                        } else {
+                            session.display_name.clone()
+                        };
+                        state.login_status = format!(
+                            "Signed in as @{} with Quick Login. OAuth is still needed for editable experiences.",
+                            session.name
+                        );
+                        state.quick_login_status = format!("Signed in as @{}.", session.name);
+                        state.login_via_quick = true;
+                        state.experiences_json = "[]".to_string();
+                        state.experiences_status = "Quick Login signs in to your Roblox account. To list editable experiences, use OAuth sign-in and grant the requested experience permissions.".to_string();
+                        state.experiences_busy = false;
+                        state.exp_gen = state.exp_gen.wrapping_add(1);
+                    }
+                    Err(error) => {
+                        state.login_status = "Signed out.".to_string();
+                        state.quick_login_code.clear();
+                        state.quick_login_status =
+                            format!("Sign-in succeeded, but the session could not be saved: {error}");
+                        state.login_user.clear();
+                    }
+                },
+                Err(error) => {
+                    state.login_status = "Signed out.".to_string();
+                    state.quick_login_code.clear();
+                    state.quick_login_status = if error.to_string() == "Quick Login cancelled" {
+                        "Sign-in cancelled.".to_string()
+                    } else {
+                        format!("Quick Login failed: {error}")
+                    };
+                    state.login_user.clear();
+                }
+            }
+            state.quick_login_busy = false;
+            state.login_busy = false;
+            state.login_gen = state.login_gen.wrapping_add(1);
+        });
+    }),
+    cancel_quick_login: qt_method!(fn cancel_quick_login(&mut self) {
+        if let Some(cancel) = self.quick_login_cancel.borrow_mut().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut state) = self.async_state.lock() {
+            state.quick_login_gen = state.quick_login_gen.wrapping_add(1);
+            state.quick_login_busy = false;
+            state.quick_login_code.clear();
+            state.quick_login_status = "Sign-in cancelled.".to_string();
+            state.login_busy = false;
+            state.login_status = "Signed out.".to_string();
+            state.login_gen = state.login_gen.wrapping_add(1);
+        }
+        self.sync_async();
     }),
     open_oauth_config: qt_method!(fn open_oauth_config(&mut self) {
         let path = oauth_config_path();
@@ -1241,7 +1501,38 @@ struct StudioApp {
         let path = oauth_config_path();
         let shared = self.async_state.clone();
         std::thread::spawn(move || {
-            let Ok(Some(mut session)) = roblox_api::load_session() else { return };
+            if let Ok(Some(mut session)) = roblox_api::load_session() {
+                let display = if session.display_name.is_empty() {
+                    session.name.clone()
+                } else {
+                    session.display_name.clone()
+                };
+                if let Ok(mut state) = shared.lock() {
+                    state.login_user = display;
+                    state.login_via_quick = false;
+                    state.login_status = format!("Restoring OAuth session for @{}â€¦", session.name);
+                    state.login_gen = state.login_gen.wrapping_add(1);
+                }
+                let result = roblox_api::OAuthConfig::load(&path)
+                    .and_then(|cfg| roblox_api::refresh(&cfg, &mut session));
+                if let Ok(mut state) = shared.lock() {
+                    match result {
+                        Ok(_) => {
+                            let _ = roblox_api::save_session(&session);
+                            state.login_status = format!("Signed in as @{}", session.name);
+                        }
+                        Err(error) => {
+                            let _ = roblox_api::clear_session();
+                            state.login_user.clear();
+                            state.login_status = format!("Previous OAuth session expired: {error}");
+                        }
+                    }
+                    state.login_gen = state.login_gen.wrapping_add(1);
+                }
+                return;
+            }
+
+            let Ok(Some(mut session)) = roblox_api::load_quick_login_session() else { return };
             let display = if session.display_name.is_empty() {
                 session.name.clone()
             } else {
@@ -1249,33 +1540,52 @@ struct StudioApp {
             };
             if let Ok(mut state) = shared.lock() {
                 state.login_user = display;
-                state.login_status = format!("Restoring session for @{}â€¦", session.name);
-                state.login_gen += 1;
+                state.login_via_quick = true;
+                state.login_status = format!("Restoring Quick Login session for @{}â€¦", session.name);
+                state.login_gen = state.login_gen.wrapping_add(1);
             }
-            let Ok(cfg) = roblox_api::OAuthConfig::load(&path) else { return };
-            let refreshed = roblox_api::refresh(&cfg, &mut session);
+            let result = roblox_api::validate_quick_login_session(&mut session);
             let Ok(mut state) = shared.lock() else { return };
-            match refreshed {
-                Ok(_) => {
-                    let _ = roblox_api::save_session(&session);
-                    state.login_status = format!("Signed in as @{}", session.name);
+            match result {
+                Ok(()) => {
+                    let _ = roblox_api::save_quick_login_session(&session);
+                    state.login_user = if session.display_name.is_empty() {
+                        session.name.clone()
+                    } else {
+                        session.display_name.clone()
+                    };
+                    state.login_via_quick = true;
+                    state.login_status = format!(
+                        "Signed in as @{} with Quick Login. OAuth is still needed for editable experiences.",
+                        session.name
+                    );
                 }
-                Err(e) => {
-                    let _ = roblox_api::clear_session();
-                    state.login_user = String::new();
-                    state.login_status = format!("Previous session expired: {e}");
+                Err(error) => {
+                    let _ = roblox_api::clear_quick_login_session();
+                    state.login_user.clear();
+                    state.login_via_quick = false;
+                    state.login_status = format!("Previous Quick Login session expired: {error}");
                 }
             }
-            state.login_gen += 1;
+            state.login_gen = state.login_gen.wrapping_add(1);
         });
     }),
     sign_out: qt_method!(fn sign_out(&mut self) {
+        if let Some(cancel) = self.quick_login_cancel.borrow_mut().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let _ = roblox_api::clear_session();
+        let _ = roblox_api::clear_quick_login_session();
         if let Ok(mut state) = self.async_state.lock() {
             state.login_user.clear();
             state.login_status = "Signed out.".to_string();
             state.login_busy = false;
-            state.login_gen += 1;
+            state.login_via_quick = false;
+            state.quick_login_code.clear();
+            state.quick_login_status.clear();
+            state.quick_login_busy = false;
+            state.quick_login_gen = state.quick_login_gen.wrapping_add(1);
+            state.login_gen = state.login_gen.wrapping_add(1);
             state.experiences_json = "[]".to_string();
             state.experiences_status = "Sign in to see your experiences.".to_string();
             state.experiences_busy = false;
@@ -1284,12 +1594,21 @@ struct StudioApp {
         self.sync_async();
     }),
     refresh_experiences: qt_method!(fn refresh_experiences(&mut self) {
-        if self
+        let (busy, quick_login) = self
             .async_state
             .lock()
-            .map(|s| s.experiences_busy)
-            .unwrap_or(false)
-        {
+            .map(|state| (state.experiences_busy, state.login_via_quick))
+            .unwrap_or((false, false));
+        if busy {
+            return;
+        }
+        if quick_login {
+            if let Ok(mut state) = self.async_state.lock() {
+                state.experiences_json = "[]".to_string();
+                state.experiences_status = "Quick Login signs in to your Roblox account. To list editable experiences, use OAuth sign-in and grant the requested experience permissions.".to_string();
+                state.exp_gen = state.exp_gen.wrapping_add(1);
+            }
+            self.sync_async();
             return;
         }
         let path = oauth_config_path();
@@ -1375,35 +1694,13 @@ struct StudioApp {
             let outcome = (|| -> anyhow::Result<PendingPlace> {
                 let dl = roblox_api::download_place(place_id)?;
                 let mut imported = rbx_core::import_place(&dl.bytes, &name)?;
-                let (m_resolved, m_failed) = insert::resolve_meshes(&mut imported.scene.parts);
-                let (s_resolved, s_failed) = if let Some(sky) = imported.scene.sky.as_mut() {
-                    insert::resolve_sky_textures(sky)
-                } else {
-                    (0, 0)
-                };
-                let mut extra = Vec::new();
-                if m_resolved > 0 {
-                    extra.push(format!("{m_resolved} mesh{} resolved", if m_resolved == 1 { "" } else { "es" }));
-                }
-                if m_failed > 0 {
-                    extra.push(format!("{m_failed} mesh{} unavailable", if m_failed == 1 { "" } else { "es" }));
-                }
-                if s_resolved > 0 {
-                    extra.push(format!("{s_resolved} sky face{}", if s_resolved == 1 { "" } else { "s" }));
-                }
-                if s_failed > 0 {
-                    extra.push(format!("{s_failed} sky face{} unavailable", if s_failed == 1 { "" } else { "s" }));
-                }
-                let note = if extra.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", extra.join(", "))
-                };
+                let note = resolve_imported_assets(&mut imported);
                 Ok(PendingPlace {
                     name,
                     imported,
                     bytes: dl.bytes.len(),
                     note,
+                    path: None,
                 })
             })();
             let Ok(mut state) = shared.lock() else { return };
@@ -1505,22 +1802,34 @@ struct StudioApp {
         };
         let mut new_parts = Vec::new();
         collect_parts_from_wire(&node, &mut new_parts);
-        // Carry over render-only assets from existing parts when they appear unchanged.
-        let old = self.scene.borrow().parts.clone();
-        for np in new_parts.iter_mut() {
-            if let Some(op) = old.iter().find(|op| {
-                op.name == np.name
-                    && op.class_name == np.class_name
-                    && (op.position.x - np.position.x).abs() < 1e-3
-                    && (op.position.y - np.position.y).abs() < 1e-3
-                    && (op.position.z - np.position.z).abs() < 1e-3
-                    && (op.size.x - np.size.x).abs() < 1e-3
-                    && (op.size.y - np.size.y).abs() < 1e-3
-                    && (op.size.z - np.size.z).abs() < 1e-3
-            }) {
-                if np.mesh_file.is_none() { np.mesh_file = op.mesh_file.clone(); }
-                if np.decal.is_none() { np.decal = op.decal.clone(); }
-                if np.mesh.is_none() { np.mesh = op.mesh.clone(); }
+        // Keep renderer-only downloads attached when QML sends back edited
+        // properties (position/color changes must not drop resolved mesh/decals).
+        let mut old: Vec<Option<rbx_core::Part>> = self
+            .scene
+            .borrow()
+            .parts
+            .clone()
+            .into_iter()
+            .map(Some)
+            .collect();
+        for (new_index, np) in new_parts.iter_mut().enumerate() {
+            let matched = old
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|op| op.name == np.name && op.class_name == np.class_name))
+                .or_else(|| {
+                    old.get(new_index)
+                        .and_then(Option::as_ref)
+                        .filter(|op| op.class_name == np.class_name)
+                        .map(|_| new_index)
+                });
+            if let Some(index) = matched {
+                if let Some(op) = old[index].take() {
+                    if np.mesh_file.is_none() { np.mesh_file = op.mesh_file; }
+                    if np.decal.is_none() { np.decal = op.decal; }
+                    if np.decal_ref.is_none() { np.decal_ref = op.decal_ref; }
+                    if np.decal_face.is_none() { np.decal_face = op.decal_face; }
+                    if np.mesh.is_none() { np.mesh = op.mesh; }
+                }
             }
         }
         self.scene.borrow_mut().parts = new_parts;
@@ -1530,11 +1839,111 @@ struct StudioApp {
     // Best-effort property edit for a selected renderable part (Workspace path).
     // `path` is the explorer path like "Workspace/Model/Part"; this updates the
     // first matching part by traversed name under Workspace and reuploads.
+    set_script_source: qt_method!(fn set_script_source(&mut self, path_q: QString, class_q: QString, source_q: QString) {
+        let path = path_q.to_string();
+        let class_name = class_q.to_string();
+        let source = source_q.to_string();
+        let mut scene = self.scene.borrow_mut();
+        if let Some(script) = scene.scripts.iter_mut().find(|script| {
+            format!("{}/{}", script.path.join("/"), script.name).trim_start_matches('/').to_string() == path
+        }) {
+            script.source = source;
+        } else if let Some(kind) = rbx_core::ScriptKind::from_class(&class_name) {
+            let mut path_parts: Vec<String> = path.split('/').map(str::to_string).collect();
+            let Some(name) = path_parts.pop() else { return };
+            scene.scripts.push(rbx_core::ScriptInstance {
+                name,
+                class_name: kind.class_name().to_string(),
+                kind,
+                origin: rbx_core::ScriptOrigin::Place,
+                path: path_parts,
+                source,
+                enabled: true,
+            });
+        }
+        *self.dirty.borrow_mut() = true;
+    }),
     set_part_property: qt_method!(fn set_part_property(&mut self, path: QString, name: QString, value: QString) {
         let path = path.to_string();
         let name = name.to_string();
         let value = value.to_string();
-        if !path.starts_with("Workspace/") && path != "Workspace" {
+        if path == "Lighting/Sky" {
+            let changed = {
+                let mut scene = self.scene.borrow_mut();
+                let sky = scene.sky.get_or_insert_with(rbx_core::SkySettings::default);
+                let file = match name.as_str() {
+                    "SkyboxBk" | "SkyboxBack" => Some(&mut sky.skybox_bk_file),
+                    "SkyboxDn" | "SkyboxDown" => Some(&mut sky.skybox_dn_file),
+                    "SkyboxFt" | "SkyboxFront" => Some(&mut sky.skybox_ft_file),
+                    "SkyboxLf" | "SkyboxLeft" => Some(&mut sky.skybox_lf_file),
+                    "SkyboxRt" | "SkyboxRight" => Some(&mut sky.skybox_rt_file),
+                    "SkyboxUp" => Some(&mut sky.skybox_up_file),
+                    _ => None,
+                };
+                if let Some(file) = file {
+                    *file = None;
+                    match name.as_str() {
+                        "SkyboxBk" | "SkyboxBack" => sky.skybox_bk = value.clone(),
+                        "SkyboxDn" | "SkyboxDown" => sky.skybox_dn = value.clone(),
+                        "SkyboxFt" | "SkyboxFront" => sky.skybox_ft = value.clone(),
+                        "SkyboxLf" | "SkyboxLeft" => sky.skybox_lf = value.clone(),
+                        "SkyboxRt" | "SkyboxRight" => sky.skybox_rt = value.clone(),
+                        "SkyboxUp" => sky.skybox_up = value.clone(),
+                        _ => unreachable!(),
+                    }
+                    true
+                } else {
+                    match name.as_str() {
+                        "SunAngularSize" => value.parse::<f32>().map(|v| sky.sun_angular_size = v).is_ok(),
+                        "MoonAngularSize" => value.parse::<f32>().map(|v| sky.moon_angular_size = v).is_ok(),
+                        "CelestialBodiesShown" => { sky.celestial_bodies_shown = matches!(value.as_str(), "true" | "True" | "1"); true }
+                        "StarCount" => value.parse::<f32>().map(|v| sky.star_count = v.max(0.0)).is_ok(),
+                        _ => false,
+                    }
+                }
+            };
+            if changed {
+                if let Some(sky) = self.scene.borrow_mut().sky.as_mut() {
+                    let _ = crate::insert::resolve_sky_textures(sky);
+                }
+                self.refresh_lighting_renderer();
+            }
+            return;
+        }
+        if path == "Lighting" {
+            let mut scene = self.scene.borrow_mut();
+            let settings = &mut scene.lighting;
+            let number = value.parse::<f32>().ok();
+            let changed = match name.as_str() {
+                "Technology" => { settings.technology = value.clone(); true }
+                "Brightness" => number.map(|v| settings.brightness = v.max(0.0)).is_some(),
+                "ClockTime" => number.map(|v| settings.clock_time = v.rem_euclid(24.0)).is_some(),
+                "GeographicLatitude" => number.map(|v| settings.geographic_latitude = v.clamp(-90.0, 90.0)).is_some(),
+                "FogStart" => number.map(|v| settings.fog_start = v.max(0.0)).is_some(),
+                "FogEnd" => number.map(|v| settings.fog_end = v.max(0.0)).is_some(),
+                "ShadowSoftness" => number.map(|v| settings.shadow_softness = v.clamp(0.0, 1.0)).is_some(),
+                "EnvironmentDiffuseScale" => number.map(|v| settings.environment_diffuse_scale = v.max(0.0)).is_some(),
+                "EnvironmentSpecularScale" => number.map(|v| settings.environment_specular_scale = v.max(0.0)).is_some(),
+                "ExposureCompensation" => number.map(|v| settings.exposure_compensation = v).is_some(),
+                "GlobalShadows" => { settings.global_shadows = matches!(value.as_str(), "true" | "True" | "1"); true }
+                "Ambient" => parse_color3(&value).map(|v| settings.ambient = v).is_some(),
+                "OutdoorAmbient" => parse_color3(&value).map(|v| settings.outdoor_ambient = v).is_some(),
+                "ColorShift_Top" => parse_color3(&value).map(|v| settings.color_shift_top = v).is_some(),
+                "ColorShift_Bottom" => parse_color3(&value).map(|v| settings.color_shift_bottom = v).is_some(),
+                "FogColor" => parse_color3(&value).map(|v| settings.fog_color = v).is_some(),
+                _ => false,
+            };
+            drop(scene);
+            if changed {
+                if name == "Technology" {
+                    self.lighting_technology = QString::from(value);
+                    self.lighting_changed();
+                }
+                self.refresh_lighting_renderer();
+            }
+            return;
+        }
+        if path.starts_with("Lighting/") || (!path.starts_with("Workspace/") && path != "Workspace") {
             return;
         }
         let target = path.rsplit('/').next().unwrap_or("").to_string();
@@ -1550,7 +1959,16 @@ struct StudioApp {
                 "Position" => {
                     if let Some(v) = parse_vec3(&value) {
                         p.position = v;
-                        p.cframe = rbx_core::CFrameValue::from_position(v);
+                        p.cframe.position = v;
+                    }
+                }
+                "CFrame" => {
+                    if let Some(cf) = parse_cframe(&value) {
+                        p.position = cf.position;
+                        p.cframe = cf;
+                    } else if let Some(position) = parse_vec3(&value) {
+                        p.position = position;
+                        p.cframe.position = position;
                     }
                 }
                 "Size" => { if let Some(v) = parse_vec3(&value) { p.size = v; } }
@@ -1558,9 +1976,8 @@ struct StudioApp {
                 "Transparency" => { if let Ok(v) = value.parse::<f32>() { p.transparency = v.clamp(0.0, 1.0); } }
                 "Reflectance" => { if let Ok(v) = value.parse::<f32>() { p.reflectance = v.clamp(0.0, 1.0); } }
                 "Material" => {
+                    // Like Studio: the material changes, the part keeps its color.
                     p.material = value.clone();
-                    // Apply Roblox material defaults on material change.
-                    p.color = rbx_render::materials::default_color(&p.material);
                 }
                 "CastShadow" => { p.cast_shadow = matches!(value.as_str(), "true" | "True" | "1"); }
                 "Anchored" | "CanCollide" | "Locked" | "Massless" => {
@@ -1643,23 +2060,7 @@ struct StudioApp {
         let _ = crate::insert::resolve_sky_textures(&mut sky);
         self.scene.borrow_mut().sky = Some(sky.clone());
 
-        let scene_snapshot = self.scene.borrow();
-        let lighting = rbx_render::LightingState::from_settings(
-            &scene_snapshot.lighting,
-            scene_snapshot.sky.as_ref(),
-            scene_snapshot.atmosphere.as_ref(),
-            &scene_snapshot.post,
-        );
-        drop(scene_snapshot);
-        *self.lighting.borrow_mut() = lighting.clone();
-        if let Some(ev) = self.embedded_viewport.borrow().as_ref() {
-            ev.set_lighting(lighting.clone());
-            ev.set_scene(self.scene.borrow().clone());
-        }
-        if let Some(nv) = self.native_viewport.borrow().as_ref() {
-            nv.set_lighting(lighting.clone());
-            nv.set_scene(self.scene.borrow().clone());
-        }
+        self.refresh_lighting_renderer();
         *self.dirty.borrow_mut() = true;
     }),
 
@@ -1878,7 +2279,6 @@ impl StudioApp {
         self.update_changed();
     }
 
-    /// Copies worker state into the Qt properties (GUI thread only).
     fn sync_async(&mut self) {
         self.pump_embedded_viewport();
         self.sync_update();
@@ -1913,6 +2313,10 @@ impl StudioApp {
                         state.login_user.clone(),
                         state.login_status.clone(),
                         state.login_busy,
+                        state.login_via_quick,
+                        state.quick_login_code.clone(),
+                        state.quick_login_status.clone(),
+                        state.quick_login_busy,
                         state.insert_gen,
                         state.insert_status.clone(),
                         state.insert_busy,
@@ -1943,6 +2347,10 @@ impl StudioApp {
                 luser,
                 lstatus,
                 lbusy,
+                lquick,
+                qcode,
+                qstatus,
+                qbusy,
                 igen,
                 istatus,
                 ibusy,
@@ -1972,6 +2380,10 @@ impl StudioApp {
             self.login_user = QString::from(luser);
             self.login_status = QString::from(lstatus);
             self.login_busy = lbusy;
+            self.login_via_quick = lquick;
+            self.quick_login_code = QString::from(qcode);
+            self.quick_login_status = QString::from(qstatus);
+            self.quick_login_busy = qbusy;
             self.login_changed();
         }
         if igen != seen_insert {
@@ -2017,81 +2429,6 @@ impl StudioApp {
             self.push_scene_to_viewports();
             *self.dirty.borrow_mut() = true;
         }
-    }
-
-    fn apply_imported_place(&mut self, imported: rbx_core::ImportedPlace, name: String, path: Option<String>) {
-        let part_count = imported.scene.parts.len();
-        // Any in-flight asset resolution belongs to the previous place.
-        *self.place_epoch.borrow_mut() += 1;
-        // Apply place lighting/sky/atmosphere/post to the renderer state.
-        let lighting = LightingState::from_settings(
-            &imported.scene.lighting,
-            imported.scene.sky.as_ref(),
-            imported.scene.atmosphere.as_ref(),
-            &imported.scene.post,
-        );
-        let tech_label = match lighting.technology {
-            rbx_render::LightingTechnology::Legacy => "Legacy",
-            rbx_render::LightingTechnology::Voxel => "Voxel",
-            rbx_render::LightingTechnology::Compatibility => "Compatibility",
-            rbx_render::LightingTechnology::ShadowMap => "ShadowMap",
-            rbx_render::LightingTechnology::Future => "Future",
-        }
-        .to_string();
-        self.lighting_technology = QString::from(tech_label);
-        self.lighting_changed();
-        *self.lighting.borrow_mut() = lighting.clone();
-        *self.scene.borrow_mut() = imported.scene.clone();
-        // Reset camera to a sensible default for the new scene.
-        let mut cam = Camera::default();
-        if let Some((min, max)) = rbx_core::parts_bounds(&imported.scene.parts) {
-            let cx = (min.x + max.x) * 0.5;
-            let cy = (min.y + max.y) * 0.5;
-            let cz = (min.z + max.z) * 0.5;
-            let span = ((max.x - min.x).powi(2) + (max.y - min.y).powi(2) + (max.z - min.z).powi(2)).sqrt().max(60.0);
-            cam.focus.x = cx;
-            cam.focus.y = cy;
-            cam.focus.z = cz;
-            cam.distance = span * 1.2;
-        }
-        *self.camera.borrow_mut() = cam.clone();
-        if let Some(ev) = self.embedded_viewport.borrow().as_ref() {
-            ev.set_camera(cam.clone());
-            ev.set_lighting(lighting.clone());
-            ev.set_scene(imported.scene.clone());
-        }
-        if let Some(nv) = self.native_viewport.borrow().as_ref() {
-            nv.set_camera(cam);
-            nv.set_lighting(lighting.clone());
-            nv.set_scene(imported.scene.clone());
-        }
-        if let Some(r) = self.renderer.borrow_mut().as_mut() {
-            r.upload_scene(&imported.scene);
-        }
-        // Stop any running play session when switching places.
-        *self.script_host.borrow_mut() = None;
-        if self.playing {
-            self.playing = false;
-            self.playing_changed();
-        }
-        *self.dirty.borrow_mut() = true;
-
-        // Rebuild Explorer tree from the place's instance hierarchy.
-        let icons_root = workspace_root().join("assets").join("studio").join("icons");
-        let registry = IconRegistry::load(&icons_root).ok();
-        let nodes: Vec<ExplorerNode> = imported
-            .root
-            .iter()
-            .map(instance_node_to_explorer)
-            .collect();
-        let tree_json = explorer_to_json(&nodes, registry.as_ref(), &icons_root).to_string();
-        self.explorer_load(QString::from(tree_json));
-
-        self.place_name = QString::from(name.clone());
-        *self.current_place_path.borrow_mut() = path;
-        self.place_status = QString::from(format!("Opened \"{name}\" ({part_count} parts)."));
-        self.place_changed();
-        self.queue_scene_assets();
     }
 
     fn apply_scene_as_place(&mut self, scene: rbx_core::Scene, name: String, path: Option<String>) {
@@ -2180,6 +2517,7 @@ impl StudioApp {
             imported,
             bytes,
             note,
+            path,
         } = pending;
         let part_count = imported.scene.parts.len();
         // Any in-flight asset resolution belongs to the previous place.
@@ -2249,6 +2587,7 @@ impl StudioApp {
         self.explorer_load(QString::from(tree_json));
 
         self.place_name = QString::from(name.clone());
+        *self.current_place_path.borrow_mut() = path;
         let kb = (bytes / 1024).max(1);
         self.place_status = QString::from(format!(
             "Opened â€œ{name}â€ â€” {part_count} part{}, {kb} KB{note}",
@@ -2357,7 +2696,9 @@ impl StudioApp {
             }
         };
         if let Some(err) = error {
+            eprintln!("[embedded viewport] stopped: {err:#}");
             *self.embedded_viewport.borrow_mut() = None;
+            *self.embedded_viewport_disabled.borrow_mut() = true;
             self.viewport_embedded = false;
             self.viewport_embedded_changed();
             *self.dirty.borrow_mut() = true;
@@ -2421,7 +2762,7 @@ impl StudioApp {
             format!("{fps:.0} fps")
         };
         let text = format!(
-            "wgpu | {} | embedded child window (no readback) | {} | Parts:{} | frames:{}",
+            "Rook/wgpu | {} | embedded child window (no readback) | {} | Parts:{} | frames:{}",
             if tech.is_empty() { "Future" } else { &tech },
             pace,
             self.scene.borrow().parts.len(),
@@ -2464,6 +2805,29 @@ impl StudioApp {
                 QString::from(line.message),
             );
         }
+    }
+
+    fn refresh_lighting_renderer(&mut self) {
+        let scene = self.scene.borrow().clone();
+        let lighting = rbx_render::LightingState::from_settings(
+            &scene.lighting,
+            scene.sky.as_ref(),
+            scene.atmosphere.as_ref(),
+            &scene.post,
+        );
+        *self.lighting.borrow_mut() = lighting.clone();
+        if let Some(ev) = self.embedded_viewport.borrow().as_ref() {
+            ev.set_lighting(lighting.clone());
+            ev.set_scene(scene.clone());
+        }
+        if let Some(nv) = self.native_viewport.borrow().as_ref() {
+            nv.set_lighting(lighting.clone());
+            nv.set_scene(scene.clone());
+        }
+        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+            renderer.upload_scene(&scene);
+        }
+        *self.dirty.borrow_mut() = true;
     }
 
     fn push_scene_to_viewports(&self) {
@@ -2522,6 +2886,26 @@ fn parse_vec3(s: &str) -> Option<rbx_core::Vector3> {
     }
 }
 
+fn parse_cframe(s: &str) -> Option<rbx_core::CFrameValue> {
+    let nums: Vec<f32> = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(str::parse::<f32>)
+        .collect::<std::result::Result<_, _>>()
+        .ok()?;
+    if nums.len() != 12 || nums.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(rbx_core::CFrameValue {
+        position: rbx_core::Vector3::new(nums[0], nums[1], nums[2]),
+        rotation: [
+            [nums[3], nums[4], nums[5]],
+            [nums[6], nums[7], nums[8]],
+            [nums[9], nums[10], nums[11]],
+        ],
+    })
+}
+
 fn parse_color3(s: &str) -> Option<[f32; 3]> {
     let nums: Vec<f32> = s
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -2552,14 +2936,18 @@ fn part_from_wire(node: &ExplorerWireNode) -> Option<rbx_core::Part> {
     if let Some(v) = node.props.get("Reflectance").and_then(|s| s.parse::<f32>().ok()) { p.reflectance = v; }
     if let Some(v) = node.props.get("Material") { p.material = v.clone(); }
     if let Some(v) = node.props.get("CastShadow").and_then(|s| match s.as_str() { "true" => Some(true), "false" => Some(false), _ => None }) { p.cast_shadow = v; }
-    // CFrame/Position: accept "x, y, z" as position; full 12-component CFrame parsed if present.
-    if let Some(cf) = node.props.get("CFrame").and_then(|s| parse_vec3(s)) {
-        p.position = cf;
-        p.cframe = rbx_core::CFrameValue::from_position(cf);
+    // Preserve full CFrame rotation when the Explorer wire carries the 12
+    // position + rotation-matrix components.
+    if let Some(cf) = node.props.get("CFrame").and_then(|s| parse_cframe(s)) {
+        p.position = cf.position;
+        p.cframe = cf;
+    } else if let Some(pos) = node.props.get("CFrame").and_then(|s| parse_vec3(s)) {
+        p.position = pos;
+        p.cframe.position = pos;
     }
     if let Some(pos) = node.props.get("Position").and_then(|s| parse_vec3(s)) {
         p.position = pos;
-        p.cframe = rbx_core::CFrameValue::from_position(pos);
+        p.cframe.position = pos;
     }
     // Shape from class or Shape prop
     p.shape = match node.class_name.as_str() {
@@ -2982,37 +3370,107 @@ fn build_qml(
 
     // Classes offered by the Explorer "New" (+) menu, in insertion order.
     let insertable_classes: &[&str] = &[
-        "Part",
-        "SpawnLocation",
+        // Containers and scripts
         "Model",
         "Folder",
+        "Configuration",
         "Script",
         "LocalScript",
         "ModuleScript",
+        // Parts and visual objects
+        "Part",
+        "WedgePart",
+        "CornerWedgePart",
+        "TrussPart",
+        "Seat",
+        "VehicleSeat",
+        "SpawnLocation",
+        "MeshPart",
+        "Decal",
+        "Texture",
+        "SpecialMesh",
+        "SurfaceAppearance",
+        "Highlight",
+        "ForceField",
+        // Attachments, constraints, and interaction
         "Attachment",
+        "Weld",
         "WeldConstraint",
+        "Motor6D",
+        "HingeConstraint",
+        "BallSocketConstraint",
+        "CylindricalConstraint",
+        "PrismaticConstraint",
+        "UniversalConstraint",
+        "NoCollisionConstraint",
+        "RodConstraint",
+        "RopeConstraint",
+        "SpringConstraint",
+        "AlignPosition",
+        "AlignOrientation",
+        "LinearVelocity",
+        "VectorForce",
+        "ProximityPrompt",
+        "ClickDetector",
+        // GUI objects and layout helpers
+        "ScreenGui",
+        "BillboardGui",
+        "SurfaceGui",
+        "Frame",
+        "CanvasGroup",
+        "ScrollingFrame",
+        "TextLabel",
+        "TextButton",
+        "TextBox",
+        "ImageLabel",
+        "ImageButton",
+        "ViewportFrame",
+        "UICorner",
+        "UIStroke",
+        "UIGradient",
+        "UIPadding",
+        "UIListLayout",
+        "UIGridLayout",
+        "UIPageLayout",
+        "UIFlexItem",
+        "UIScale",
+        "UIAspectRatioConstraint",
+        // Values and communication
         "BoolValue",
         "IntValue",
         "NumberValue",
         "StringValue",
+        "Vector3Value",
+        "CFrameValue",
+        "BrickColorValue",
         "ObjectValue",
-        "ScreenGui",
-        "Frame",
-        "TextLabel",
-        "TextButton",
-        "ImageLabel",
-        "BillboardGui",
-        "SurfaceGui",
+        "RemoteEvent",
+        "RemoteFunction",
+        "BindableEvent",
+        "BindableFunction",
+        // Lighting, particles, and audio
         "PointLight",
         "SpotLight",
+        "SurfaceLight",
         "ParticleEmitter",
+        "Beam",
+        "Trail",
         "Fire",
         "Smoke",
         "Sparkles",
-        "Sound",
-        "ClickDetector",
-        "Camera",
+        "Atmosphere",
         "Sky",
+        "BloomEffect",
+        "BlurEffect",
+        "ColorCorrectionEffect",
+        "Sound",
+        "SoundGroup",
+        "ChorusSoundEffect",
+        "ReverbSoundEffect",
+        "EqualizerSoundEffect",
+        "DistortionSoundEffect",
+        "Camera",
+        "Tool",
     ];
 
     // Roblox API reflection: all enums + class properties (from API dump)
@@ -3119,6 +3577,7 @@ fn build_qml(
         r##"import QtQuick 2.15
 import QtQuick.Window 2.15
 import QtQuick.Controls 2.15
+import QtQuick.Dialogs 6.8
 import QtQuick.Layouts 1.15
 
 ApplicationWindow {{
@@ -3203,6 +3662,13 @@ ApplicationWindow {{
     property string experiencesStatus: ""
     property bool showSettings: false
     property bool showOpenCloudDialog: false
+    property bool showExplorer: true
+    property bool showProperties: true
+    property bool showToolbox: true
+    property bool showConsole: true
+    property bool geometricSnap: false
+    property bool showTextureDialog: false
+    property string textureIdInput: ""
     property string openCloudKey: ""
     property bool openCloudReveal: false
     property string openCloudError: ""
@@ -3279,11 +3745,12 @@ ApplicationWindow {{
             if (studio.opencloud_linked) root.openCloudError = "";
         }}
         function onLogin_changed() {{
-            if (studio.login_user !== "" && root.startNav === "Experiences") {{
+            if (studio.login_user !== "" && root.startNav === "Experiences" && !studio.login_via_quick) {{
                 studio.refresh_experiences();
             }}
+            if (studio.login_user !== "" && studio.login_via_quick && !studio.quick_login_busy) quickLoginPopup.close();
             var loginError = studio.login_status || "";
-            if (studio.login_user === "" && !studio.login_busy && loginError !== "" && loginError !== "Signed out.") {{
+            if (studio.login_user === "" && !studio.login_busy && loginError !== "" && loginError !== "Signed out." && loginError.indexOf("Quick Login") < 0) {{
                 loginSetupPopup.open();
             }}
         }}
@@ -3441,11 +3908,127 @@ ApplicationWindow {{
         root.showOpenDialog = false;
         studio.open_place_file_path(p);
     }}
-    function ribbonControl(id) {{
-        if (id === "Settings") {{
-            root.openSettings();
+    // Writes one line to the Output panel and brings it on screen.
+    function outputLine(level, text) {{
+        var lines = (root.consoleLines || []).slice();
+        var d = new Date();
+        function two(n) {{ return (n < 10 ? "0" : "") + n; }}
+        lines.push({{
+            time: two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds()),
+            level: level,
+            text: String(text)
+        }});
+        root.consoleLines = lines;
+        root.showConsole = true;
+    }}
+    function unsupportedTool(label) {{
+        root.outputLine("warn", label + " is not implemented in Rustblox Studio yet.");
+    }}
+    function currentProp(name, fallback) {{
+        var n = root.selectedNode;
+        var v = (n && n.props) ? n.props[name] : undefined;
+        return (v === undefined || v === null || v === "") ? fallback : v;
+    }}
+    function toggleSelectedFlag(prop) {{
+        if (!root.selectedNode || !root.explorerSelected) {{
+            root.outputLine("warn", "Select an object first.");
             return;
         }}
+        var on = String(root.currentProp(prop, "false")) === "true";
+        root.setSelectedProperty(prop, on ? "false" : "true");
+        root.outputLine("info", (root.selectedNode.name || "Object") + "." + prop + " = " + (on ? "false" : "true"));
+    }}
+    function openMaterialPicker() {{
+        if (!root.selectedNode) {{
+            root.outputLine("warn", "Select a part before choosing a material.");
+            return;
+        }}
+        var items = root.enumItems("Material");
+        if (!items || items.length === 0) {{
+            root.unsupportedTool("The material picker");
+            return;
+        }}
+        enumPopup.items = items;
+        enumPopup.currentValue = String(root.currentProp("Material", ""));
+        enumPopup.propName = "Material";
+        enumPopup.x = 120;
+        enumPopup.y = 140;
+        enumPopup.open();
+    }}
+    function openTextureDialog() {{
+        if (!root.selectedNode) {{
+            root.outputLine("warn", "Select a part before applying a texture.");
+            return;
+        }}
+        root.textureIdInput = "";
+        root.showTextureDialog = true;
+        if (typeof texInput !== "undefined" && texInput) texInput.text = "";
+    }}
+    function closeTextureDialog() {{
+        root.showTextureDialog = false;
+        root.textureIdInput = "";
+    }}
+    function submitTextureId() {{
+        var raw = (typeof texInput !== "undefined" && texInput) ? String(texInput.text || "") : root.textureIdInput;
+        var m = raw.match(/(\d+)/);
+        if (!m) {{
+            root.outputLine("warn", "Enter a Roblox image asset id (for example 1234567890).");
+            return;
+        }}
+        var name = root.selectedNode ? (root.selectedNode.name || "part") : "part";
+        root.setSelectedProperty("Texture", "rbxassetid://" + m[1]);
+        root.closeTextureDialog();
+        root.outputLine("info", "Applying texture " + m[1] + " to " + name + "…");
+    }}
+    // Wraps the selected instance (and its children) in a Model.
+    function groupSelected() {{
+        var path = root.explorerSelected;
+        var node = nodeByPath(path);
+        if (!node) {{
+            root.outputLine("warn", "Select an object to group.");
+            return;
+        }}
+        var parentPath = parentPathOf(path) || "Workspace";
+        if (parentPath === "" || parentPath === path) {{
+            root.outputLine("warn", "Services and top-level items cannot be grouped.");
+            return;
+        }}
+        var removed = removeNodeAt(path);
+        if (!removed) return;
+        var model = {{
+            name: "Model",
+            className: "Model",
+            icon: (root.classIcons && root.classIcons["Model"]) ? root.classIcons["Model"] : "",
+            props: {{}},
+            children: [removed]
+        }};
+        var newPath = insertNodeAt(parentPath, model, true);
+        root.outputLine("info", "Grouped \"" + (removed.name || "instance") + "\" into a Model.");
+        if (newPath) root.explorerExpanded[newPath] = true;
+        root.explorerExpanded = Object.assign({{}}, root.explorerExpanded);
+    }}
+    function togglePanel(name) {{
+        if (name === "Explorer") root.showExplorer = !root.showExplorer;
+        else if (name === "Properties") root.showProperties = !root.showProperties;
+        else if (name === "Toolbox") root.showToolbox = !root.showToolbox;
+        else if (name === "Output" || name === "Command") root.showConsole = !root.showConsole;
+    }}
+    function ctlActive(id) {{
+        // Touch propsRevision so the ribbon re-evaluates when a property changes.
+        root.propsRevision;
+        if (id === "Select" || id === "Move" || id === "Scale" || id === "Rotate" || id === "Transform") return root.activeTool === id;
+        if (id === "SnapToGrid") return root.snapToGrid;
+        if (id === "Geometric") return root.geometricSnap;
+        if (id === "Explorer") return root.showExplorer;
+        if (id === "Properties") return root.showProperties;
+        if (id === "Toolbox") return root.showToolbox;
+        if (id === "Output" || id === "Command") return root.showConsole;
+        if (id === "Lock") return String(root.currentProp("Locked", "false")) === "true";
+        if (id === "Anchor") return String(root.currentProp("Anchored", "false")) === "true";
+        return false;
+    }}
+    function ribbonControl(id) {{
+        // Transform tools.
         if (id === "Select" || id === "Move" || id === "Scale" || id === "Rotate" || id === "Transform") {{
             root.activeTool = id;
             studio.set_active_tool(id);
@@ -3454,8 +4037,96 @@ ApplicationWindow {{
         if (id === "SnapToGrid") {{
             root.snapToGrid = !root.snapToGrid;
             studio.set_tool_snap(root.snapToGrid, root.moveIncrement, root.rotateIncrement, root.scaleIncrement);
+            root.outputLine("info", "Snap to grid " + (root.snapToGrid ? "on" : "off") + ".");
             return;
         }}
+        if (id === "Geometric") {{
+            root.geometricSnap = !root.geometricSnap;
+            root.outputLine("info", "Geometric snapping " + (root.geometricSnap ? "on" : "off") + ".");
+            return;
+        }}
+
+        // Insertion.
+        if (id === "Part") {{ root.insertObject("Part"); root.outputLine("info", "Inserted Part."); return; }}
+        if (id === "Script") {{ root.insertObject("Script"); return; }}
+        if (id === "GUI") {{ root.insertObject("ScreenGui"); root.outputLine("info", "Inserted ScreenGui."); return; }}
+        if (id === "Frame") {{ root.insertObject("Frame"); return; }}
+        if (id === "Label") {{ root.insertObject("TextLabel"); return; }}
+        if (id === "Input") {{ root.insertObject("TextButton"); return; }}
+        if (id === "Appearance") {{ root.insertObject("UIStroke"); return; }}
+        if (id === "Layout") {{ root.insertObject("UIListLayout"); return; }}
+        if (id === "Constraint") {{
+            if (root.activeTab === "UI") {{ root.insertObject("UIAspectRatioConstraint"); return; }}
+            root.unsupportedTool("Physics constraint insertion");
+            return;
+        }}
+        if (id === "Effect") {{ root.insertObject("PointLight"); return; }}
+        if (id === "Attachment") {{ root.insertObject("Attachment"); return; }}
+        if (id === "Weld") {{ root.insertObject("WeldConstraint"); return; }}
+
+        // Editing.
+        if (id === "Material") {{ root.openMaterialPicker(); return; }}
+        if (id === "Color") {{
+            if (!root.selectedNode) {{ root.outputLine("warn", "Select a part before choosing a color."); return; }}
+            root.openColorPicker("Color", root.currentProp("Color", "0.639216, 0.635294, 0.647059"));
+            return;
+        }}
+        if (id === "Texture") {{ root.openTextureDialog(); return; }}
+        if (id === "Group") {{ root.groupSelected(); return; }}
+        if (id === "Lock") {{ root.toggleSelectedFlag("Locked"); return; }}
+        if (id === "Anchor") {{ root.toggleSelectedFlag("Anchored"); return; }}
+        if (id === "Import") {{ root.openFileDialog(); return; }}
+
+        // Panels.
+        if (id === "Explorer" || id === "Properties" || id === "Toolbox" || id === "Output" || id === "Command") {{
+            root.togglePanel(id);
+            return;
+        }}
+        if (id === "Assets") {{ root.unsupportedTool("The Asset Manager"); return; }}
+        if (id === "StyleEditor") {{ root.unsupportedTool("The Style Editor"); return; }}
+        if (id === "Settings") {{ root.openSettings(); return; }}
+
+        // Document tabs.
+        if (id === "Back" || id === "Forward") {{
+            var tabs = root.docTabs || [];
+            var idx = -1;
+            for (var i = 0; i < tabs.length; i++) {{ if (tabs[i].id === root.activeDocTab) {{ idx = i; break; }} }}
+            if (idx >= 0 && tabs.length > 1) {{
+                var next = id === "Back" ? Math.max(0, idx - 1) : Math.min(tabs.length - 1, idx + 1);
+                root.activeDocTab = tabs[next].id;
+            }}
+            return;
+        }}
+
+        // Not implemented yet: say so instead of doing nothing.
+        var known = {{
+            Terrain: "The Terrain editor",
+            Character: "The rig/character builder",
+            Setup: "Rig setup",
+            Accessory: "Accessory tools",
+            Adaptive: "Adaptive avatar tools",
+            UGCValidation: "UGC validation",
+            ClipEditor: "The animation clip editor",
+            GraphEditor: "The animation graph editor",
+            Pivot: "Pivot editing",
+            Reset: "Pivot reset",
+            Constraint: "Constraint insertion",
+            Align: "The Align tool",
+            Union: "CSG Union",
+            Intersect: "CSG Intersect",
+            Separate: "CSG Separate",
+            Negate: "CSG Negate",
+            Format: "The script formatter",
+            Find: "Script find",
+            GoToLine: "Go to line",
+            Breakpoints: "The breakpoint panel",
+            CallStack: "The call stack panel",
+            Watch: "The watch panel",
+            Analysis: "Script analysis",
+            ScriptActivity: "Script activity"
+        }};
+        if (known[id]) {{ root.unsupportedTool(known[id]); return; }}
+        root.outputLine("warn", "Ribbon control \"" + id + "\" is not wired yet.");
     }}
 
     function tabById(id) {{
@@ -3667,26 +4338,56 @@ ApplicationWindow {{
     }}
     function openColorPicker(propName, value, anchorItem) {{
         var c = root.colorParts(value);
-        colorPopup.propName = propName;
-        colorPopup.r = c[0];
-        colorPopup.g = c[1];
-        colorPopup.b = c[2];
-        var w = 268;
-        var ih = (typeof colorPopupCol !== "undefined" && colorPopupCol) ? colorPopupCol.implicitHeight : 0;
-        var h = ih > 0 ? Math.min(420, Math.max(300, ih + 20)) : 300;
-        colorPopup.width = w;
-        colorPopup.height = h;
-        var p = anchorItem ? anchorItem.mapToItem(null, 0, 0) : {{ x: 0, y: 0 }};
-        var px = Math.min(Math.max(4, p.x), root.width - w - 6);
-        var py = p.y + (anchorItem ? anchorItem.height : 20) + 2;
-        if (py + h > root.height - 6) {{
-            var above = p.y - h - 2;
-            py = above > 6 ? above : Math.max(6, root.height - h - 6);
+        nativeColorDialog.propertyName = propName;
+        nativeColorDialog.selectedColor = Qt.rgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, 1.0);
+        nativeColorDialog.open();
+    }}
+    function openScriptTab(node, path) {{
+        if (!node || !["Script", "LocalScript", "ModuleScript"].includes(node.className)) return;
+        var tabs = (root.docTabs || []).slice();
+        var tabId = "instance-script:" + path;
+        var existing = tabs.findIndex(function (tab) {{ return tab.id === tabId; }});
+        if (existing >= 0) {{
+            root.activeDocTab = tabId;
+            return;
         }}
-        colorPopup.x = px;
-        colorPopup.y = py;
-        root.syncColorInputs();
-        colorPopup.open();
+        var source = node.props && node.props.Source ? String(node.props.Source) : "";
+        var scriptIcon = node.icon || (node.className === "LocalScript" ? "{icon_local_script}" : "{icon_script}");
+        tabs.push({{
+            id: tabId,
+            title: node.name || node.className,
+            kind: "script",
+            icon: scriptIcon,
+            source: source,
+            instancePath: path
+        }});
+        root.docTabs = tabs;
+        root.activeDocTab = tabId;
+    }}
+    function updateScriptSource(tabId, source) {{
+        var tabs = (root.docTabs || []).slice();
+        var changed = false;
+        for (var i = 0; i < tabs.length; i++) {{
+            if (tabs[i].id === tabId && tabs[i].kind === "script" && tabs[i].source !== source) {{
+                var updated = Object.assign({{}}, tabs[i]);
+                updated.source = source;
+                tabs[i] = updated;
+                if (updated.instancePath) {{
+                    var node = root.nodeByPath(updated.instancePath);
+                    if (node) {{
+                        if (!node.props) node.props = {{}};
+                        node.props.Source = source;
+                        root.selectedNode = node;
+                        root.explorerTree = (root.explorerTree || []).slice();
+                        root.propsRevision++;
+                        studio.set_script_source(updated.instancePath, node.className, source);
+                    }}
+                }}
+                changed = true;
+                break;
+            }}
+        }}
+        if (changed) root.docTabs = tabs;
     }}
     function commitColorFields() {{
         colorPopup.r = clampByte(colorPopup.r);
@@ -4096,6 +4797,7 @@ ApplicationWindow {{
                     border.width: 0
                 }}
                 Row {{
+                    id: nodeContentRow
                     anchors.left: parent.left
                     anchors.leftMargin: 4 + nodeCol.depth * 14
                     anchors.verticalCenter: parent.verticalCenter
@@ -4140,13 +4842,14 @@ ApplicationWindow {{
                         color: "{text}"
                         font.family: root.uiFont
                         font.pixelSize: 12
+                        width: Math.min(implicitWidth, Math.max(0, nodeCol.width - (4 + nodeCol.depth * 14) - 74))
                         elide: Text.ElideRight
                     }}
                 }}
                 MouseArea {{
                     id: rowMa
                     anchors.fill: parent
-                    anchors.rightMargin: 32
+                    anchors.rightMargin: 20
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     onClicked: function(mouse) {{
@@ -4157,17 +4860,22 @@ ApplicationWindow {{
                             root.insertAnchorX = ap.x;
                             root.insertAnchorY = ap.y;
                             explorerContextMenu.popup();
-                        }} else {{
-                            if (nodeCol.hasKids) root.toggleExpanded(nodeCol.fullPath);
+                        }} else if (nodeCol.hasKids) {{
+                            root.toggleExpanded(nodeCol.fullPath);
                         }}
+                    }}
+                    onDoubleClicked: function(mouse) {{
+                        root.explorerSelected = nodeCol.fullPath;
+                        root.selectedNode = node;
+                        root.openScriptTab(node, nodeCol.fullPath);
                     }}
                 }}
                 Rectangle {{
                     id: addBtn
                     visible: rowMa.containsMouse || addMa.containsMouse
                     width: 14; height: 14; radius: 3
-                    // Sits immediately after the instance name, not at the row edge.
-                    x: nodeName.mapToItem(nodeCol, nodeName.width, 0).x + 4
+                    // Put the plus just after the visible last character, with a small gap.
+                    x: Math.min(parent.width - width - 6, nodeContentRow.x + nodeName.x + Math.min(nodeName.paintedWidth, nodeName.width) + 4)
                     y: (parent.height - height) / 2
                     color: addMa.containsMouse ? "{s300}" : "transparent"
                     Text {{
@@ -4375,9 +5083,9 @@ ApplicationWindow {{
                         }}
                         background: Rectangle {{ anchors.fill: parent; anchors.margins: 2; radius: 4; color: mi5.highlighted && mi5.enabled ? root.themeMenuHover : "transparent" }}
                     }}
-                    MenuItem {{ text: studio.playing ? "Stop (F5)" : "Play (F5)"; enabled: !root.showStartPage; onTriggered: studio.set_playing(!studio.playing) }}
+                    MenuItem {{ text: studio.playing ? "Stop (F5)" : "Play Solo (F5)"; enabled: !root.showStartPage; onTriggered: studio.set_playing(!studio.playing) }}
+                    MenuItem {{ text: studio.playtest_running ? "Stop Playtest (F6)" : "Playtest (F6)"; enabled: !root.showStartPage; onTriggered: studio.playtest() }}
                     MenuSeparator {{ contentItem: Rectangle {{ implicitHeight: 1; color: "{stroke}"; opacity: 0.5 }} background: Item {{ implicitHeight: 9 }} }}
-                    MenuItem {{ text: "Play Here"; enabled: false }}
                     MenuItem {{ text: "Run"; enabled: false }}
                 }}
                 Menu {{
@@ -4464,7 +5172,7 @@ ApplicationWindow {{
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: {{
                             if (studio.login_user !== "") studio.sign_out();
-                            else studio.login_roblox();
+                            else loginMethodPopup.open();
                         }}
                     }}
                 }}
@@ -4550,11 +5258,13 @@ ApplicationWindow {{
                                 model: group.controls || []
                                 delegate: Rectangle {{
                                     property var ctl: modelData
+                                    property bool active: root.ctlActive(ctl.id)
                                     width: Math.max(52, ctlLabel.implicitWidth + 20)
                                     height: 86
                                     radius: 4
-                                    color: ctlMa.containsMouse ? "{s200}" : "transparent"
-                                    border.width: 0
+                                    color: (active || ctlMa.containsMouse) ? "{s200}" : "transparent"
+                                    border.width: active ? 1 : 0
+                                    border.color: "{accent}"
                                     Column {{
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         anchors.verticalCenter: parent.verticalCenter
@@ -4705,6 +5415,7 @@ ApplicationWindow {{
 
                 Rectangle {{
                     id: toolboxDock
+                    visible: root.showToolbox
                     SplitView.preferredWidth: 300
                     SplitView.minimumWidth: 230
                     SplitView.fillHeight: true
@@ -5254,6 +5965,12 @@ ApplicationWindow {{
                                             MouseArea {{ anchors.fill: parent; onClicked: studio.open_native_viewport() }}
                                         }}
                                         Rectangle {{
+                                            radius: 4; color: studio.playtest_running ? "#7A2E2ECC" : "{s200}"; border.width: 1; border.color: studio.playtest_running ? "#B85C5C" : "{stroke}"
+                                            implicitHeight: 24; implicitWidth: playtestLabel.implicitWidth + 16
+                                            Text {{ id: playtestLabel; anchors.centerIn: parent; text: studio.playtest_running ? "Stop Playtest (F6)" : "Playtest (F6)"; color: "{text}"; font.family: root.uiFont; font.pixelSize: 11 }}
+                                            MouseArea {{ anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: studio.playtest() }}
+                                        }}
+                                        Rectangle {{
                                             radius: 4; color: "#15161ACC"; border.width: 1; border.color: "{stroke}"
                                             implicitHeight: 24; implicitWidth: flyHint.implicitWidth + 16
                                             Text {{ id: flyHint; anchors.centerIn: parent; text: "WASD + Q/E fly"; color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 10 }}
@@ -5354,6 +6071,7 @@ ApplicationWindow {{
                                                             id: scriptEditor
                                                             anchors.fill: parent
                                                             text: docContent.activeTabObj ? (docContent.activeTabObj.source || "") : ""
+                                                            onTextChanged: if (activeFocus && docContent.activeTabObj) root.updateScriptSource(docContent.activeTabObj.id, text)
                                                             color: "transparent"
                                                             selectedTextColor: "#FFFFFF"
                                                             selectionColor: "#264F78"
@@ -5394,6 +6112,7 @@ ApplicationWindow {{
 
                     Rectangle {{
                         id: consoleDock
+                        visible: root.showConsole
                         SplitView.preferredHeight: 180
                         SplitView.minimumHeight: 90
                         SplitView.fillWidth: true
@@ -5518,6 +6237,7 @@ ApplicationWindow {{
 
                     Rectangle {{
                         id: explorerDock
+                        visible: root.showExplorer
                         SplitView.preferredHeight: 420
                         SplitView.minimumHeight: 120
                         SplitView.fillWidth: true
@@ -5627,6 +6347,7 @@ ApplicationWindow {{
 
                     Rectangle {{
                         id: propertiesDock
+                        visible: root.showProperties
                         SplitView.fillHeight: true
                         SplitView.minimumHeight: 120
                         SplitView.fillWidth: true
@@ -5995,7 +6716,16 @@ ApplicationWindow {{
         }}
     }}
 
-    // Color3 picker: palette + hex + RGB, anchored under the property swatch.
+    ColorDialog {{
+        id: nativeColorDialog
+        title: "Choose Color3"
+        property string propertyName: ""
+        onAccepted: root.applyColorParts(propertyName,
+            Math.round(selectedColor.r * 255),
+            Math.round(selectedColor.g * 255),
+            Math.round(selectedColor.b * 255))
+    }}
+
     Popup {{
         id: colorPopup
         property string propName: ""
@@ -6698,9 +7428,10 @@ ApplicationWindow {{
     // Esc closes dialogs / overlays.
     Shortcut {{
         sequence: "Escape"
-        enabled: root.showOpenDialog || root.showSettings
+        enabled: root.showOpenDialog || root.showSettings || root.showTextureDialog
         onActivated: {{
-            if (root.showOpenDialog) root.closeFileDialog();
+            if (root.showTextureDialog) root.closeTextureDialog();
+            else if (root.showOpenDialog) root.closeFileDialog();
             else if (root.showOpenCloudDialog) root.closeOpenCloudDialog();
             else root.closeSettings();
         }}
@@ -6719,6 +7450,7 @@ ApplicationWindow {{
     Shortcut {{ sequence: "4"; enabled: !root.showStartPage && !root.showSettings; onActivated: root.ribbonControl("Rotate") }}
     Shortcut {{ sequence: "5"; enabled: !root.showStartPage && !root.showSettings; onActivated: root.ribbonControl("Transform") }}
     Shortcut {{ sequence: "F5"; enabled: !root.showStartPage && !root.showSettings; onActivated: studio.set_playing(!studio.playing) }}
+    Shortcut {{ sequence: "F6"; enabled: !root.showStartPage && !root.showSettings; onActivated: studio.playtest() }}
 
     // Open from File dialog (path-based fallback; native picker not wired in qmetaobject bootstrap)
     Rectangle {{
@@ -6754,6 +7486,47 @@ ApplicationWindow {{
                     Item {{ Layout.fillWidth: true }}
                     Rectangle {{ width: 80; height: 28; radius: 4; color: cancelOpenMa.containsMouse ? "{s300}" : "transparent"; border.width: 1; border.color: "{stroke}"; Text {{ anchors.centerIn: parent; text: "Cancel"; color: "{text}"; font.family: root.uiFont; font.pixelSize: 11 }} MouseArea {{ id: cancelOpenMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.closeFileDialog() }} }}
                     Rectangle {{ width: 80; height: 28; radius: 4; color: openNowMa.containsMouse ? "#3D7BFF" : "{accent}"; Text {{ anchors.centerIn: parent; text: "Open"; color: "white"; font.family: root.uiFontMedium; font.pixelSize: 11 }} MouseArea {{ id: openNowMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.submitOpenFileDialog() }} }}
+                }}
+            }}
+        }}
+    }}
+
+    // Apply Texture dialog: asset id → Decal/Texture on the selected part.
+    Rectangle {{
+        anchors.fill: parent
+        visible: root.showTextureDialog
+        z: 451
+        color: "#99000000"
+        MouseArea {{ anchors.fill: parent; onClicked: root.closeTextureDialog() }}
+        Rectangle {{
+            width: 480; height: 170; radius: 6
+            color: "{s200}"
+            anchors.centerIn: parent
+            MouseArea {{ anchors.fill: parent }}
+            ColumnLayout {{
+                anchors.fill: parent; anchors.margins: 16; spacing: 10
+                Text {{ text: "Apply Texture"; color: "{text}"; font.family: root.uiFontMedium; font.pixelSize: 14 }}
+                Text {{ text: "Paste a Roblox image asset id. The image is cached and drawn on the selected part."; color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }}
+                Rectangle {{
+                    Layout.fillWidth: true; Layout.preferredHeight: 32; radius: 4
+                    color: "{s100}"; border.width: 1; border.color: texInput.activeFocus ? "{accent}" : "{stroke}"
+                    TextInput {{
+                        id: texInput
+                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                        verticalAlignment: Text.AlignVCenter
+                        color: "{text}"; selectionColor: "{accent}"; selectedTextColor: "#ffffff"
+                        font.family: root.uiFont; font.pixelSize: 12
+                        selectByMouse: true; clip: true
+                        onTextChanged: root.textureIdInput = text
+                        onAccepted: root.submitTextureId()
+                        Component.onCompleted: forceActiveFocus()
+                    }}
+                }}
+                RowLayout {{
+                    Layout.fillWidth: true
+                    Item {{ Layout.fillWidth: true }}
+                    Rectangle {{ width: 80; height: 28; radius: 4; color: cancelTexMa.containsMouse ? "{s300}" : "transparent"; border.width: 1; border.color: "{stroke}"; Text {{ anchors.centerIn: parent; text: "Cancel"; color: "{text}"; font.family: root.uiFont; font.pixelSize: 11 }} MouseArea {{ id: cancelTexMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.closeTextureDialog() }} }}
+                    Rectangle {{ width: 80; height: 28; radius: 4; color: applyTexMa.containsMouse ? "#3D7BFF" : "{accent}"; Text {{ anchors.centerIn: parent; text: "Apply"; color: "white"; font.family: root.uiFontMedium; font.pixelSize: 11 }} MouseArea {{ id: applyTexMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.submitTextureId() }} }}
                 }}
             }}
         }}
@@ -7040,7 +7813,7 @@ ApplicationWindow {{
                                             width: 140; height: 30; radius: 4; color: "{accent}"
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             Text {{ anchors.centerIn: parent; text: "Sign in"; color: "#FFFFFF"; font.family: root.uiFontMedium; font.pixelSize: 12 }}
-                                            MouseArea {{ anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: studio.login_roblox() }}
+                                            MouseArea {{ anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: loginMethodPopup.open() }}
                                         }}
                                     }}
                                 }}
@@ -7131,6 +7904,102 @@ ApplicationWindow {{
                             }}
                         }}
                     }}
+                }}
+            }}
+        }}
+    }}
+
+    Popup {{
+        id: loginMethodPopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(400, root.width - 32)
+        padding: 20
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {{ color: "{s200}"; border.width: 1; border.color: "{stroke}"; radius: 6 }}
+        contentItem: Column {{
+            spacing: 12
+            Text {{ text: "Sign in to Roblox"; color: "{text}"; font.family: root.uiFontBold; font.pixelSize: 18 }}
+            Text {{
+                width: parent.width
+                text: "Choose Quick Login with a one-time code, or use the existing OAuth browser flow."
+                color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 12; wrapMode: Text.WordWrap
+            }}
+            Button {{
+                text: "Quick Login — enter a code in Roblox"
+                Layout.fillWidth: true
+                onClicked: {{ loginMethodPopup.close(); quickLoginPopup.open(); studio.quick_login_roblox() }}
+            }}
+            Button {{
+                text: "Sign in with OAuth in browser"
+                Layout.fillWidth: true
+                onClicked: {{ loginMethodPopup.close(); studio.login_roblox() }}
+            }}
+        }}
+    }}
+
+    Popup {{
+        id: quickLoginPopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(430, root.width - 32)
+        padding: 20
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onClosed: {{ if (studio.quick_login_busy) studio.cancel_quick_login() }}
+        background: Rectangle {{ color: "{s200}"; border.width: 1; border.color: "{stroke}"; radius: 6 }}
+        contentItem: Column {{
+            spacing: 12
+            Text {{ text: "Roblox Quick Login"; color: "{text}"; font.family: root.uiFontBold; font.pixelSize: 18 }}
+            Text {{
+                width: parent.width
+                text: "On a device where you are already signed in, open Roblox Account Settings > Quick Login, enter this code, then review and approve the sign-in. Only enter codes you requested. Codes expire after five minutes. The approved session is stored in Windows Credential Manager; editable experiences still require OAuth."
+                color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 12; wrapMode: Text.WordWrap
+            }}
+            Rectangle {{
+                width: parent.width; height: 62; radius: 5
+                color: "{s100}"; border.width: 1; border.color: "{stroke}"
+                TextInput {{
+                    id: quickLoginCodeInput
+                    anchors.fill: parent; anchors.margins: 8
+                    text: studio.quick_login_code
+                    readOnly: true; selectByMouse: true; selectionColor: "{accent}"
+                    horizontalAlignment: TextInput.AlignHCenter; verticalAlignment: TextInput.AlignVCenter
+                    color: "{text}"; font.family: "Consolas"; font.pixelSize: 25; font.bold: true
+                    clip: true
+                }}
+                Text {{
+                    anchors.centerIn: parent
+                    visible: studio.quick_login_code === "" && studio.quick_login_busy
+                    text: "Requesting code…"; color: "{text_muted}"; font.family: root.uiFont; font.pixelSize: 13
+                }}
+            }}
+            Text {{
+                width: parent.width
+                text: studio.quick_login_status
+                color: studio.quick_login_status.indexOf("failed") >= 0 || studio.quick_login_status.indexOf("expired") >= 0 || studio.quick_login_status.indexOf("rejected") >= 0 ? "#F87171" : "{text_muted}"
+                font.family: root.uiFont; font.pixelSize: 12; wrapMode: Text.WordWrap
+            }}
+            Row {{
+                spacing: 8
+                Button {{
+                    text: "Copy code"
+                    enabled: studio.quick_login_code !== ""
+                    onClicked: {{ quickLoginCodeInput.selectAll(); quickLoginCodeInput.copy(); quickLoginCodeInput.deselect() }}
+                }}
+                Item {{ Layout.fillWidth: true }}
+                Button {{
+                    text: studio.quick_login_busy ? "Cancel" : (studio.login_via_quick ? "Done" : "Close")
+                    onClicked: {{
+                        if (studio.quick_login_busy) studio.cancel_quick_login();
+                        quickLoginPopup.close();
+                    }}
+                }}
+                Button {{
+                    visible: !studio.quick_login_busy && (studio.quick_login_status.indexOf("failed") >= 0 || studio.quick_login_status.indexOf("expired") >= 0)
+                    text: "New code"
+                    onClicked: {{ studio.quick_login_roblox() }}
                 }}
             }}
         }}
@@ -7435,6 +8304,9 @@ qmetaobject::qrc!(
 
 fn main() -> Result<()> {
     studio_resources();
+    // Rook's renderer reaches the host through its platform (threads, files, network);
+    // the Studio app is the host, so install the native one before any viewport starts.
+    let _ = rook_platform::install(rook_platform::Platform::native());
     std::env::set_var("QT_QUICK_CONTROLS_STYLE", "Basic");
 
     let tokens = DesignTokens::bundled(ThemeName::Default, ColorMode::Dark)?;

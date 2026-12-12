@@ -106,6 +106,13 @@ pub struct Part {
     /// Cached image used as this part's surface texture (Toolbox Image/Decal insert).
     #[serde(default)]
     pub decal: Option<String>,
+    /// Asset reference (`rbxassetid://…`) of a `Decal`/`Texture` child, kept so
+    /// the file can be fetched and cached after import.
+    #[serde(default)]
+    pub decal_ref: Option<String>,
+    /// Face the decal is applied to (`Top`, `Front`, …); `None` means `Top`.
+    #[serde(default)]
+    pub decal_face: Option<String>,
 }
 
 impl Default for Part {
@@ -125,6 +132,8 @@ impl Default for Part {
             mesh: None,
             mesh_file: None,
             decal: None,
+            decal_ref: None,
+            decal_face: None,
         }
     }
 }
@@ -297,6 +306,8 @@ fn default_baseplate() -> Part {
         mesh: None,
         mesh_file: None,
         decal: None,
+        decal_ref: None,
+        decal_face: None,
     }
 }
 
@@ -464,9 +475,12 @@ fn instance_props(inst: &Instance) -> std::collections::BTreeMap<String, String>
     for (key, value) in inst.properties.iter() {
         let text = match value {
             Variant::String(s) => s.clone(),
+            Variant::BinaryString(s) => String::from_utf8_lossy(s.as_ref()).to_string(),
             Variant::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
             Variant::Float32(v) => trim_float(*v),
             Variant::Float64(v) => trim_float(*v as f32),
+            Variant::Color3(c) => format!("{}, {}, {}", trim_float(c.r), trim_float(c.g), trim_float(c.b)),
+            Variant::Color3uint8(c) => format!("{}, {}, {}", c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0),
             Variant::Int32(v) => v.to_string(),
             Variant::Int64(v) => v.to_string(),
             Variant::Content(c) => match c.value() {
@@ -617,6 +631,10 @@ fn collect_baseparts(referent: Ref, dom: &WeakDom, out: &mut Vec<Part>) {
         }
         p.shape = get_shape(inst, class);
         p.mesh = get_mesh_ref(inst, dom, referent, class);
+        if let Some((uri, face)) = get_surface_decal(inst, dom) {
+            p.decal_ref = Some(uri);
+            p.decal_face = face;
+        }
         out.push(p);
     }
     for child in inst.children().to_vec() {
@@ -665,22 +683,64 @@ fn get_mesh_ref(inst: &Instance, dom: &WeakDom, referent: Ref, class: &str) -> O
     None
 }
 
+/// A `Decal` or `Texture` child: its `Texture` content URI and the face it
+/// covers (`Face` enum), so the image can be resolved after import.
+fn get_surface_decal(inst: &Instance, dom: &WeakDom) -> Option<(String, Option<String>)> {
+    for child_ref in inst.children() {
+        let Some(child) = dom.get_by_ref(*child_ref) else {
+            continue;
+        };
+        if !matches!(child.class.as_str(), "Decal" | "Texture") {
+            continue;
+        }
+        let uri = get_content(child, "Texture")
+            .or_else(|| get_content(child, "TextureId"))
+            .or_else(|| get_content(child, "TextureContent"))?;
+        if uri.trim().is_empty() {
+            continue;
+        }
+        return Some((uri, get_enum_value(child, "Face").map(normal_id_name)));
+    }
+    None
+}
+
+/// The numeric value behind an enum-typed property. Binary files carry
+/// `Variant::Enum`, XML `<token>`s arrive as `EnumItem` before conversion.
+fn get_enum_value(inst: &Instance, name: &str) -> Option<u32> {
+    match prop(inst, name)? {
+        Variant::Enum(e) => Some(e.to_u32()),
+        Variant::EnumItem(e) => Some(e.value),
+        _ => None,
+    }
+}
+
+/// `Enum.NormalId` value → its name, as written to `Part::decal_face`.
+fn normal_id_name(value: u32) -> String {
+    match value {
+        0 => "Right",
+        1 => "Top",
+        2 => "Back",
+        3 => "Left",
+        4 => "Bottom",
+        5 => "Front",
+        _ => "Top",
+    }
+    .to_string()
+}
+
 fn get_shape(inst: &Instance, class: &str) -> PartShape {
     match class {
         "WedgePart" => PartShape::Wedge,
         "CornerWedgePart" => PartShape::CornerWedge,
         _ => {
-            // Part.Shape is an EnumItem
-            if let Some(name) = get_enum_name(inst, "Shape") {
-                return match name.as_str() {
-                    "Ball" => PartShape::Ball,
-                    "Cylinder" => PartShape::Cylinder,
-                    "Wedge" => PartShape::Wedge,
-                    "CornerWedge" => PartShape::CornerWedge,
-                    _ => PartShape::Block,
-                };
+            // Part.Shape is an enum; 0 Ball, 1 Block, 2 Cylinder, 3 Wedge, 4 CornerWedge.
+            match get_enum_value(inst, "Shape") {
+                Some(0) => PartShape::Ball,
+                Some(2) => PartShape::Cylinder,
+                Some(3) => PartShape::Wedge,
+                Some(4) => PartShape::CornerWedge,
+                _ => PartShape::Block,
             }
-            PartShape::Block
         }
     }
 }
@@ -726,12 +786,15 @@ fn extract_sky(root: Ref, dom: &WeakDom) -> Option<SkySettings> {
     }
     let inst = sky_inst?;
     Some(SkySettings {
-        skybox_bk: get_content(inst, "SkyboxBk").unwrap_or_default(),
-        skybox_dn: get_content(inst, "SkyboxDn").unwrap_or_default(),
-        skybox_ft: get_content(inst, "SkyboxFt").unwrap_or_default(),
-        skybox_lf: get_content(inst, "SkyboxLf").unwrap_or_default(),
-        skybox_rt: get_content(inst, "SkyboxRt").unwrap_or_default(),
-        skybox_up: get_content(inst, "SkyboxUp").unwrap_or_default(),
+        // `rbx_binary`/`rbx_xml` normalize to the reflection database's
+        // canonical names (`SkyboxBackContent`, …); older files still carry
+        // the deprecated `SkyboxBk`-style `ContentId` properties.
+        skybox_bk: get_content_any(inst, &["SkyboxBackContent", "SkyboxBack", "SkyboxBk"]),
+        skybox_dn: get_content_any(inst, &["SkyboxDownContent", "SkyboxDown", "SkyboxDn"]),
+        skybox_ft: get_content_any(inst, &["SkyboxFrontContent", "SkyboxFront", "SkyboxFt"]),
+        skybox_lf: get_content_any(inst, &["SkyboxLeftContent", "SkyboxLeft", "SkyboxLf"]),
+        skybox_rt: get_content_any(inst, &["SkyboxRightContent", "SkyboxRight", "SkyboxRt"]),
+        skybox_up: get_content_any(inst, &["SkyboxUpContent", "SkyboxUp"]),
         skybox_bk_file: None,
         skybox_dn_file: None,
         skybox_ft_file: None,
@@ -854,12 +917,25 @@ fn get_material(inst: &Instance) -> Option<String> {
 
 fn get_content(inst: &Instance, name: &str) -> Option<String> {
     match prop(inst, name)? {
-        Variant::Content(c) => Some(format!("{:?}", c)),
-        Variant::ContentId(c) => Some(format!("{:?}", c)),
+        Variant::Content(c) => match c.value() {
+            rbx_types::ContentType::Uri(uri) => Some(uri.clone()),
+            rbx_types::ContentType::Object(referent) => Some(format!("{referent:?}")),
+            _ => None,
+        },
+        Variant::ContentId(c) => Some(c.as_str().to_string()),
         Variant::String(s) => Some(s.to_string()),
         Variant::BinaryString(s) => Some(String::from_utf8_lossy(s.as_ref()).to_string()),
         _ => None,
     }
+}
+
+/// Reads a Content property under any known serialized name, skipping empty
+/// aliases so an older blank property cannot hide a populated modern one.
+fn get_content_any(inst: &Instance, names: &[&str]) -> String {
+    names
+        .iter()
+        .find_map(|name| get_content(inst, name).filter(|value| !value.trim().is_empty()))
+        .unwrap_or_default()
 }
 
 fn get_cframe(inst: &Instance, name: &str) -> Option<CFrameValue> {
@@ -931,6 +1007,65 @@ mod tests {
         assert_eq!(dom.get_by_ref(dom.root_ref()).unwrap().children().len(), 1);
         assert_eq!(find_asset_reference(rbx.as_bytes(), &["MeshId"]), Some(123456));
         assert_eq!(find_asset_reference(b"not a model", &["Texture"]), None);
+    }
+
+    /// `Decal`/`Texture` children become a part's surface image reference plus
+    /// the face they cover (`Front` = 5), so the importer can fetch them.
+    #[test]
+    fn imports_skybox_faces_from_xml_content_properties() {
+        let xml = r#"<roblox version="4">
+  <Item class="Lighting" referent="RBX0">
+    <Properties><string name="Name">Lighting</string></Properties>
+    <Item class="Sky" referent="RBX1">
+      <Properties>
+        <string name="Name">Sky</string>
+        <Content name="SkyboxBk"><url>rbxassetid://101</url></Content>
+        <Content name="SkyboxDn"><url>rbxassetid://102</url></Content>
+        <Content name="SkyboxFt"><url>rbxassetid://103</url></Content>
+        <Content name="SkyboxLf"><url>rbxassetid://104</url></Content>
+        <Content name="SkyboxRt"><url>rbxassetid://105</url></Content>
+        <Content name="SkyboxUp"><url>rbxassetid://106</url></Content>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>"#;
+        let imported = import_place(xml.as_bytes(), "SkyTest").expect("import skybox");
+        let sky = imported.scene.sky.expect("Sky child under Lighting");
+        assert_eq!(sky.skybox_bk, "rbxassetid://101");
+        assert_eq!(sky.skybox_dn, "rbxassetid://102");
+        assert_eq!(sky.skybox_ft, "rbxassetid://103");
+        assert_eq!(sky.skybox_lf, "rbxassetid://104");
+        assert_eq!(sky.skybox_rt, "rbxassetid://105");
+        assert_eq!(sky.skybox_up, "rbxassetid://106");
+    }
+
+    #[test]
+    fn imports_decal_children() {
+        let xml = r#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <string name="Name">Wall</string>
+    </Properties>
+    <Item class="Decal" referent="RBX1">
+      <Properties>
+        <string name="Name">Picture</string>
+        <Content name="Texture"><url>http://www.roblox.com/asset/?id=6319951708</url></Content>
+        <token name="Face">5</token>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>"#;
+        let model = import_model(xml.as_bytes()).expect("import model with decal");
+        let part = model
+            .parts
+            .iter()
+            .find(|p| p.name == "Wall")
+            .expect("Wall part imported");
+        assert_eq!(
+            part.decal_ref.as_deref(),
+            Some("http://www.roblox.com/asset/?id=6319951708")
+        );
+        assert_eq!(part.decal_face.as_deref(), Some("Front"));
     }
 
     #[test]

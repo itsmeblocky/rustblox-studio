@@ -332,13 +332,20 @@ fn model(name: &str, bytes: Vec<u8>, len: usize, note: String) -> Result<BuiltIn
     let _ = name;
     let class = model.class_name.clone();
     let (resolved, failed) = resolve_meshes(&mut model.parts);
-    let note = if resolved > 0 || failed > 0 {
+    let (decals, decals_failed) = resolve_decals(&mut model.parts);
+    let note = if resolved > 0 || failed > 0 || decals > 0 || decals_failed > 0 {
         let mut extra = Vec::new();
         if resolved > 0 {
             extra.push(format!("{resolved} mesh{} resolved", if resolved == 1 { "" } else { "es" }));
         }
         if failed > 0 {
             extra.push(format!("{failed} mesh{} unavailable", if failed == 1 { "" } else { "es" }));
+        }
+        if decals > 0 {
+            extra.push(format!("{decals} texture{} resolved", if decals == 1 { "" } else { "s" }));
+        }
+        if decals_failed > 0 {
+            extra.push(format!("{decals_failed} texture{} unavailable", if decals_failed == 1 { "" } else { "s" }));
         }
         format!("{note}, {}", extra.join(", "))
     } else {
@@ -357,25 +364,11 @@ fn model(name: &str, bytes: Vec<u8>, len: usize, note: String) -> Result<BuiltIn
 /// place's `Sky` instance. Failures are ignored (gradient/clear fallback remains).
 pub fn resolve_sky_textures(sky: &mut rbx_core::SkySettings) -> (usize, usize) {
     fn resolve_one(uri: &str) -> Option<String> {
-        let asset_id = parse_asset_id(uri)?;
-        if let Some(path) = asset_cache::find(Kind::Texture, asset_id) {
+        if let Some(path) = resolve_builtin_sky(uri) {
             return Some(path.display().to_string());
         }
-        let download = roblox_api::download_asset(asset_id).ok()?;
-        let bytes = download.bytes;
-        if image::load_from_memory(&bytes).is_err() {
-            return None;
-        }
-        let ext = asset_cache::ext_for(Kind::Texture, &bytes, &download.content_type);
-        let path = asset_cache::store(
-            Kind::Texture,
-            asset_id,
-            ext,
-            &bytes,
-            download.asset_type_id,
-            &download.content_type,
-        )
-        .ok()?;
+        let asset_id = parse_asset_id(uri)?;
+        let path = resolve_texture(asset_id)?;
         Some(path.display().to_string())
     }
 
@@ -396,11 +389,118 @@ pub fn resolve_sky_textures(sky: &mut rbx_core::SkySettings) -> (usize, usize) {
         if let Some(path) = resolve_one(uri) {
             *slot = Some(path);
             resolved += 1;
-        } else {
-            // Only count as failed if there was an asset id we tried to fetch.
-            if parse_asset_id(uri).is_some() {
-                failed += 1;
+        } else if !uri.trim().is_empty() {
+            failed += 1;
+        }
+    }
+    (resolved, failed)
+}
+
+/// Resolve Roblox's packaged `rbxasset://textures/sky/...` faces from a local
+/// client install. The `.tex` files are DDS payloads understood by Rook.
+fn resolve_builtin_sky(uri: &str) -> Option<std::path::PathBuf> {
+    let (scheme, relative) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("rbxasset") {
+        return None;
+    }
+    let relative = relative.replace('\\', "/");
+    let relative = relative.trim_start_matches('/');
+    let mut components = std::path::Path::new(relative).components();
+    if components.next()?.as_os_str() != "textures"
+        || components.next()?.as_os_str() != "sky"
+        || components.next().is_none()
+        || components.next().is_some()
+    {
+        return None;
+    }
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let versions = std::path::PathBuf::from(local_app_data)
+        .join("Roblox")
+        .join("Versions");
+    find_builtin_sky(&versions, std::path::Path::new(relative))
+}
+
+fn find_builtin_sky(versions: &std::path::Path, relative: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut installs: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+        std::fs::read_dir(versions)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                if !metadata.is_dir() {
+                    return None;
+                }
+                Some((metadata.modified().unwrap_or(std::time::UNIX_EPOCH), entry.path()))
+            })
+            .collect();
+    installs.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, install) in installs {
+        for content_root in ["PlatformContent/pc", "content"] {
+            let path = install.join(content_root).join(relative);
+            if path.is_file() {
+                return Some(path);
             }
+        }
+    }
+    None
+}
+
+/// Cache hit for a texture asset id, if one was downloaded before.
+fn find_texture(asset_id: i64) -> Option<std::path::PathBuf> {
+    asset_cache::find(Kind::Texture, asset_id)
+}
+
+/// Downloads a texture payload, unwraps a `Decal`/`Texture` container when the
+/// asset is served that way, verifies it decodes as an image and caches it.
+fn fetch_texture(asset_id: i64) -> Option<std::path::PathBuf> {
+    let download = roblox_api::download_asset(asset_id).ok()?;
+    let mut bytes = download.bytes;
+    let mut content_type = download.content_type;
+    let mut type_id = download.asset_type_id;
+    if image::load_from_memory(&bytes).is_err() {
+        if let Some(inner) = rbx_core::find_asset_reference(&bytes, &["Texture", "TextureId"]) {
+            if inner != asset_id {
+                if let Ok(inner_dl) = roblox_api::download_asset(inner) {
+                    bytes = inner_dl.bytes;
+                    content_type = inner_dl.content_type;
+                    type_id = inner_dl.asset_type_id;
+                }
+            }
+        }
+    }
+    if image::load_from_memory(&bytes).is_err() {
+        return None;
+    }
+    let ext = asset_cache::ext_for(Kind::Texture, &bytes, &content_type);
+    asset_cache::store(Kind::Texture, asset_id, ext, &bytes, type_id, &content_type).ok()
+}
+
+/// Resolves a texture asset reference to a cached file, downloading on a miss.
+fn resolve_texture(asset_id: i64) -> Option<std::path::PathBuf> {
+    find_texture(asset_id).or_else(|| fetch_texture(asset_id))
+}
+
+/// Best-effort: downloads and caches the images behind `Decal`/`Texture`
+/// children imported from a place. Failures keep the part's plain surface.
+pub fn resolve_decals(parts: &mut [rbx_core::Part]) -> (usize, usize) {
+    let mut resolved = 0usize;
+    let mut failed = 0usize;
+    for part in parts.iter_mut() {
+        if part.decal.is_some() {
+            continue;
+        }
+        let Some(uri) = part.decal_ref.as_deref() else {
+            continue;
+        };
+        let Some(asset_id) = parse_asset_id(uri) else {
+            continue;
+        };
+        match resolve_texture(asset_id) {
+            Some(path) => {
+                part.decal = Some(path.display().to_string());
+                resolved += 1;
+            }
+            None => failed += 1,
         }
     }
     (resolved, failed)
@@ -487,6 +587,30 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Png)
             .expect("encode png");
         out.into_inner()
+    }
+
+    #[test]
+    fn resolves_packaged_sky_faces_from_a_roblox_install() {
+        let root = std::env::temp_dir().join(format!(
+            "rustblox-sky-resolver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos(),
+        ));
+        let expected = root
+            .join("version-test")
+            .join("PlatformContent/pc/textures/sky/sky512_bk.tex");
+        std::fs::create_dir_all(expected.parent().expect("sky path parent")).expect("create sky path");
+        std::fs::write(&expected, b"DDS test sky").expect("write sky fixture");
+
+        let found = find_builtin_sky(
+            &root,
+            std::path::Path::new("textures/sky/sky512_bk.tex"),
+        );
+        assert_eq!(found, Some(expected));
+        std::fs::remove_dir_all(root).expect("remove sky fixture");
     }
 
     #[test]

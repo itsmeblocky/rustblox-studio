@@ -23,9 +23,11 @@ pub const REPO: &str = "rustblox-studio";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const USER_AGENT: &str = concat!("RustbloxStudio/", env!("CARGO_PKG_VERSION"));
 
-/// Version this build reports; the workspace version from Cargo.toml.
+/// Version this build reports; release builds may override the Cargo version.
 pub fn current_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    option_env!("RUSTBLOX_RELEASE_VERSION")
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
 }
 
 /// One downloadable file attached to a release.
@@ -73,8 +75,8 @@ pub fn update_root() -> PathBuf {
     base.join("RustbloxStudio").join("updates")
 }
 
-/// Parses `v1.2.3` / `1.2.3-beta.1` / `1.2` into a comparable triple.
-pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
+/// Parses `v1.2.3.4` / `1.2.3-beta.1` / `1.2` into a comparable version.
+pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, u64)> {
     let trimmed = raw.trim();
     let trimmed = trimmed
         .strip_prefix('v')
@@ -89,15 +91,18 @@ pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
     if core.is_empty() {
         return None;
     }
-    let mut parts = [0u64; 3];
-    for (index, piece) in core.split('.').take(3).enumerate() {
-        let digits: String = piece.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
+    let pieces: Vec<_> = core.split('.').collect();
+    if pieces.len() > 4 {
+        return None;
+    }
+    let mut parts = [0u64; 4];
+    for (index, piece) in pieces.into_iter().enumerate() {
+        if piece.is_empty() || !piece.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        parts[index] = digits.parse().ok()?;
+        parts[index] = piece.parse().ok()?;
     }
-    Some((parts[0], parts[1], parts[2]))
+    Some((parts[0], parts[1], parts[2], parts[3]))
 }
 
 /// `true` when `remote` is a strictly higher version than `local`.
@@ -473,10 +478,12 @@ mod tests {
 
     #[test]
     fn parses_versions_with_prefixes_and_suffixes() {
-        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
-        assert_eq!(parse_version("2.0.0-beta.4"), Some((2, 0, 0)));
-        assert_eq!(parse_version(" 0.1.0 "), Some((0, 1, 0)));
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, 0)));
+        assert_eq!(parse_version("v0.1.4.5"), Some((0, 1, 4, 5)));
+        assert_eq!(parse_version("0.1.4.5.6"), None);
+        assert_eq!(parse_version("1.2"), Some((1, 2, 0, 0)));
+        assert_eq!(parse_version("2.0.0-beta.4"), Some((2, 0, 0, 0)));
+        assert_eq!(parse_version(" 0.1.0 "), Some((0, 1, 0, 0)));
         assert_eq!(parse_version("nightly"), None);
         assert_eq!(parse_version(""), None);
     }
@@ -486,6 +493,8 @@ mod tests {
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(is_newer("0.10.0", "0.9.9"));
         assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(is_newer("0.1.4.5", "0.1.4"));
+        assert!(!is_newer("0.1.4.5", "0.1.4.5"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
         assert!(!is_newer("garbage", "0.1.0"));

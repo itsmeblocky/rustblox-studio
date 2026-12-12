@@ -10,13 +10,16 @@ fn renderer() -> Option<ViewportRenderer> {
     ViewportRenderer::new(320, 240).ok()
 }
 
-/// Uniform-colour surface → textured surface should add per-pixel variance.
-fn luma_spread(rgba: &[u8]) -> f32 {
-    let n = (rgba.len() / 4).max(1) as f32;
-    let lumas: Vec<f32> = rgba
+/// Per-pixel luma of an RGBA frame.
+fn luma_values(rgba: &[u8]) -> Vec<f32> {
+    rgba
         .chunks_exact(4)
         .map(|p| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
-        .collect();
+        .collect()
+}
+
+fn spread(lumas: &[f32]) -> f32 {
+    let n = lumas.len().max(1) as f32;
     let mean = lumas.iter().sum::<f32>() / n;
     (lumas.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / n).sqrt()
 }
@@ -59,11 +62,30 @@ fn cached_roblox_material_map_is_used() {
     let without_map = renderer.render_to_rgba(&camera, &lighting).expect("baseline render");
     renderer.set_material_textures_dir(Some(dir.clone()));
     let with_map = renderer.render_to_rgba(&camera, &lighting).expect("textured render");
-    let baseline_spread = luma_spread(&without_map);
-    let mapped_spread = luma_spread(&with_map);
+
+    // The map only changes the pixels it covers, so use those as the surface
+    // mask. Comparing spread inside the mask isolates texture detail from the
+    // slab/background contrast and from the map's overall brightness.
+    let before = luma_values(&without_map);
+    let after = luma_values(&with_map);
+    let mut surface_before = Vec::new();
+    let mut surface_after = Vec::new();
+    for (a, b) in before.iter().zip(after.iter()) {
+        if (a - b).abs() > 1.0 {
+            surface_before.push(*a);
+            surface_after.push(*b);
+        }
+    }
+    assert!(
+        surface_before.len() > 10_000,
+        "cached material map should cover a large surface, only {} px changed",
+        surface_before.len()
+    );
+    let baseline_spread = spread(&surface_before);
+    let mapped_spread = spread(&surface_after);
     assert!(
         mapped_spread > baseline_spread + 2.0,
-        "cached Roblox material map should add texture detail: baseline {baseline_spread:.3}, mapped {mapped_spread:.3}"
+        "cached Roblox material map should add texture detail: surface spread {baseline_spread:.3}, mapped {mapped_spread:.3}"
     );
     std::fs::remove_dir_all(dir).expect("remove material cache");
 }
